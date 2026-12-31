@@ -1,0 +1,680 @@
+/// High-level UTF-8 UAX #9 API with 100% semantic parity against `unicode-bidi 0.3.18`:
+/// [[InitialInfo]], [[BidiInfo]], [[ParagraphBidiInfo]], [[Paragraph]], [[VisualRuns]],
+/// [[get_base_direction]], [[get_base_direction_full]], and custom [[BidiDataSource]] variants.
+namespace unicode_bidi
+
+/// Result of [[BidiInfo.visual_runs]] and [[ParagraphBidiInfo.visual_runs]]:
+/// L1-adjusted levels (`levels`) and L2 visual runs (`runs`).
+pub struct VisualRuns {
+    pub levels: Vec<Level>,
+    pub runs: Vec<LevelRun>,
+}
+
+/// Initial bidi information of a UTF-8 string (paragraphs and per-byte original `BidiClass`).
+pub struct InitialInfo {
+    pub text: str,
+    pub original_classes: Vec<BidiClass>,
+    pub paragraphs: Vec<ParagraphInfo>,
+}
+
+/// Find paragraphs and `BidiClass` values using the embedded Unicode 16.0.0 UCD data.
+pub fn InitialInfo.new(text: str, default_para_level: Option<Level>) -> InitialInfo {
+    let ds: HardcodedBidiData = HardcodedBidiData {}
+    InitialInfo.new_with_data_source(ds, text, default_para_level)
+}
+
+/// Find paragraphs and `BidiClass` values using a custom [[BidiDataSource]].
+pub fn InitialInfo.new_with_data_source<D: BidiDataSource>(
+    data_source: D,
+    text: str,
+    default_para_level: Option<Level>,
+) -> InitialInfo {
+    let bytes: [u8] = text
+    let n: u64 = bytes.len()
+    let orig_u8: Vec<u8> = Vec.with_capacity(n)
+    let paragraphs: Vec<ParagraphInfo> = Vec.new()
+    let iso_stack: Vec<IsolateEntry> = Vec.new()
+
+    let para_start: u64 = 0u64
+    let para_level_opt: Option<Level> = default_para_level
+
+    let i: u64 = 0u64
+    while i < n {
+        let dec: DecodedScalar = utf8_decode_at(bytes, i, n)
+        let cls: u8 = BidiDataSource.bidi_class_of(data_source, dec.cp).to_u8()
+        let j: u64 = 0u64
+        while j < dec.len {
+            orig_u8.push(cls)
+            j += 1u64
+        }
+
+        if cls == BC_B {
+            let para_end: u64 = i + dec.len
+            paragraphs.push(ParagraphInfo {
+                range: LevelRun { start: para_start, end: para_end },
+                level: para_level_opt ?? LTR_LEVEL,
+            })
+            para_start = para_end
+            para_level_opt = default_para_level
+            iso_stack.clear()
+        } else if cls == BC_L || cls == BC_R || cls == BC_AL {
+            let iso_n: u64 = iso_stack.len()
+            if iso_n > 0u64 {
+                let top: IsolateEntry = iso_stack[iso_n - 1u64]
+                if orig_u8[top.start] == BC_FSI {
+                    let repl: u8 = if cls == BC_L { BC_LRI } else { BC_RLI }
+                    let k: u64 = 0u64
+                    while k < top.len {
+                        orig_u8[top.start + k] = repl
+                        k += 1u64
+                    }
+                }
+            } else if para_level_opt.is_none() {
+                para_level_opt = .Some(if cls != BC_L { RTL_LEVEL } else { LTR_LEVEL })
+            }
+        } else if cls == BC_RLI || cls == BC_LRI || cls == BC_FSI {
+            iso_stack.push(IsolateEntry { start: i, len: dec.len })
+        } else if cls == BC_PDI {
+            let iso_n: u64 = iso_stack.len()
+            if iso_n > 0u64 { iso_stack.truncate(iso_n - 1u64) }
+        }
+        i += dec.len
+    }
+
+    if para_start < n {
+        paragraphs.push(ParagraphInfo {
+            range: LevelRun { start: para_start, end: n },
+            level: para_level_opt ?? LTR_LEVEL,
+        })
+    }
+
+    let original_classes: Vec<BidiClass> = Vec.with_capacity(n)
+    let k: u64 = 0u64
+    while k < n {
+        original_classes.push(BidiClass.from_u8(orig_u8[k]))
+        k += 1u64
+    }
+
+    InitialInfo {
+        text: text.clone(),
+        original_classes,
+        paragraphs,
+    }
+}
+
+/// Complete UAX #9 bidi information of a UTF-8 string (`original_classes` and `levels`
+/// are indexed by UTF-8 byte offsets; multi-byte characters repeat their class/level
+/// across every byte).
+pub struct BidiInfo {
+    pub text: str,
+    pub original_classes: Vec<BidiClass>,
+    pub levels: Vec<Level>,
+    pub paragraphs: Vec<ParagraphInfo>,
+}
+
+/// Split `text` into paragraphs and resolve UAX #9 embedding levels using Unicode 16.0.0 UCD data.
+pub fn BidiInfo.new(text: str, default_para_level: Option<Level>) -> BidiInfo {
+    let ds: HardcodedBidiData = HardcodedBidiData {}
+    let bytes: [u8] = text
+    let scratch: BidiScratch = BidiScratch.with_capacity(bytes.len())
+    scratch_analyze_inner(mut scratch, ds, bytes, default_para_level, true, true)
+    bidi_info_from_scratch(text, move scratch)
+}
+
+/// Split `text` into paragraphs and resolve UAX #9 embedding levels using a custom [[BidiDataSource]].
+pub fn BidiInfo.new_with_data_source<D: BidiDataSource>(
+    data_source: D,
+    text: str,
+    default_para_level: Option<Level>,
+) -> BidiInfo {
+    let bytes: [u8] = text
+    let scratch: BidiScratch = BidiScratch.with_capacity(bytes.len())
+    scratch_analyze_inner(mut scratch, data_source, bytes, default_para_level, false, true)
+    bidi_info_from_scratch(text, move scratch)
+}
+
+priv fn bidi_info_from_scratch(text: str, move scratch: BidiScratch) -> BidiInfo {
+    let n: u64 = scratch.levels.len()
+    let original_classes: Vec<BidiClass> = Vec.with_capacity(n)
+    let levels: Vec<Level> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        original_classes.push(BidiClass.from_u8(scratch.orig_classes[i]))
+        levels.push(level_unchecked(scratch.levels[i]))
+        i += 1u64
+    }
+    BidiInfo {
+        text: text.clone(),
+        original_classes,
+        levels,
+        paragraphs: scratch.paragraphs,
+    }
+}
+
+/// Produce Rule L1 reordered levels for `line` (returns full-length level vector matching
+/// `bi.levels.len()`, adjusting only bytes inside `line`).
+pub fn BidiInfo.reordered_levels(bi: BidiInfo, para: ParagraphInfo, line: LevelRun) -> Vec<Level> {
+    let total: u64 = bi.levels.len()
+    let out_u8: Vec<u8> = Vec.with_capacity(total)
+    let i: u64 = 0u64
+    while i < total {
+        out_u8.push(bi.levels[i].number())
+        i += 1u64
+    }
+    if line.start < line.end && line.end <= total {
+        let llen: u64 = line.end - line.start
+        let line_cls: Vec<u8> = Vec.with_capacity(llen)
+        let k: u64 = line.start
+        while k < line.end {
+            line_cls.push(bi.original_classes[k].to_u8())
+            k += 1u64
+        }
+        let text_bytes: [u8] = bi.text
+        let line_lvl_sl: [u8] = std.buf.slice_u8_mut(mut out_u8.items, line.start, line.end)
+        reorder_levels_utf8(
+            line_cls.view_of(),
+            mut line_lvl_sl,
+            text_bytes[line.start..line.end],
+            para.level.number(),
+        )
+    }
+    let out: Vec<Level> = Vec.with_capacity(total)
+    let j: u64 = 0u64
+    while j < total {
+        out.push(level_unchecked(out_u8[j]))
+        j += 1u64
+    }
+    out
+}
+
+/// Produce Rule L1 reordered levels, one [[Level]] per Unicode scalar value in `bi.text`.
+pub fn BidiInfo.reordered_levels_per_char(bi: BidiInfo, para: ParagraphInfo, line: LevelRun) -> Vec<Level> {
+    let lv: Vec<Level> = bi.reordered_levels(para, line)
+    let bytes: [u8] = bi.text
+    let n: u64 = bytes.len()
+    let out: Vec<Level> = Vec.new()
+    let i: u64 = 0u64
+    while i < n {
+        out.push(lv[i])
+        i += utf8_char_len_clamped(bytes, i, n)
+    }
+    out
+}
+
+/// Run Rules L1 & L2 on `line` and return `(reordered_levels, visual_runs)`.
+pub fn BidiInfo.visual_runs(bi: BidiInfo, para: ParagraphInfo, line: LevelRun) -> VisualRuns {
+    let lv: Vec<Level> = bi.reordered_levels(para, line)
+    let total: u64 = lv.len()
+    if line.start >= line.end || line.end > total {
+        return VisualRuns { levels: lv, runs: [] }
+    }
+    let lv_u8: Vec<u8> = Vec.with_capacity(total)
+    let i: u64 = 0u64
+    while i < total {
+        lv_u8.push(lv[i].number())
+        i += 1u64
+    }
+    let llen: u64 = line.end - line.start
+    let runs_buf: Vec<LevelRun> = Vec.filled(llen, LevelRun { start: 0u64, end: 0u64 })
+    let runs_sl: [LevelRun] = std.buf.slice_mut<LevelRun>(mut runs_buf.items, 0u64, llen)
+    let rc: u64 = visual_runs_l2(lv_u8.view_of(), line.start, line.end, mut runs_sl)
+    runs_buf.truncate(rc)
+    VisualRuns { levels: lv, runs: runs_buf }
+}
+
+/// Reorder `line` into display order (Rules L1 & L2; does not apply L3 combining or L4 mirroring).
+pub fn BidiInfo.reorder_line(bi: BidiInfo, para: ParagraphInfo, line: LevelRun) -> str {
+    let bytes: [u8] = bi.text
+    let total: u64 = bytes.len()
+    if line.start >= line.end || line.end > total {
+        return ""
+    }
+    if !has_rtl(bi.levels.view_of()[line.start..line.end]) {
+        return bi.text[line.start..line.end].clone()
+    }
+    let vr: VisualRuns = bi.visual_runs(para, line)
+    let any_rtl_run: bool = false
+    let r: u64 = 0u64
+    while r < vr.runs.len() {
+        if vr.levels[vr.runs[r].start].is_rtl() {
+            any_rtl_run = true
+            break
+        }
+        r += 1u64
+    }
+    if !any_rtl_run {
+        return bi.text[line.start..line.end].clone()
+    }
+
+    let lv_u8: Vec<u8> = Vec.with_capacity(vr.levels.len())
+    let i: u64 = 0u64
+    while i < vr.levels.len() {
+        lv_u8.push(vr.levels[i].number())
+        i += 1u64
+    }
+    let llen: u64 = line.end - line.start
+    let out_buf: Vec<u8> = Vec.filled(llen, 0u8)
+    let out_sl: [u8] = std.buf.slice_u8_mut(mut out_buf.items, 0u64, llen)
+    let _ = write_reordered_line_utf8(bytes, lv_u8.view_of(), vr.runs.view_of(), vr.runs.len(), mut out_sl)
+    std.text.from_utf8(out_buf) ?? bi.text[line.start..line.end].clone()
+}
+
+/// Rule L2 index permutation (convenience static wrapper around [[reorder_visual]]).
+pub fn BidiInfo.reorder_visual(levels: [Level]) -> Vec<u64> {
+    reorder_visual(levels)
+}
+
+/// Returns `true` if any resolved level in `bi.levels` is RTL (odd).
+@inline(always)
+pub fn BidiInfo.has_rtl(bi: BidiInfo) -> bool {
+    has_rtl(bi.levels.view_of())
+}
+
+/// Returns the direction (`Ltr`, `Rtl`, or `Mixed`) of paragraph `para` in `bi`.
+@inline(always)
+pub fn BidiInfo.paragraph_direction(bi: BidiInfo, para: ParagraphInfo) -> Direction {
+    para_direction(bi.levels.view_of()[para.range.start..para.range.end])
+}
+
+/// Returns the resolved [[Level]] at paragraph-relative byte offset `pos`.
+@inline(always)
+pub fn BidiInfo.paragraph_level_at(bi: BidiInfo, para: ParagraphInfo, pos: u64) -> Level {
+    bi.levels[para.range.start + pos]
+}
+
+/// Helper wrapper representing a single paragraph handle (paired with its [[BidiInfo]]).
+@derive(Copy, Eq, Hash)
+pub struct Paragraph {
+    pub para: ParagraphInfo,
+}
+
+/// Create a [[Paragraph]] handle from a [[ParagraphInfo]].
+@inline(always)
+pub fn Paragraph.new(para: ParagraphInfo) -> Paragraph {
+    Paragraph { para }
+}
+
+/// Return the direction (`Ltr`, `Rtl`, or `Mixed`) of this paragraph in `info`.
+@inline(always)
+pub fn Paragraph.direction(bi: Paragraph, info: BidiInfo) -> Direction {
+    info.paragraph_direction(bi.para)
+}
+
+/// Return the resolved [[Level]] at paragraph-relative byte offset `pos` in `info`.
+@inline(always)
+pub fn Paragraph.level_at(bi: Paragraph, info: BidiInfo, pos: u64) -> Level {
+    info.paragraph_level_at(bi.para, pos)
+}
+
+// ---------------------------------------------------------------------------
+// ParagraphBidiInfo (Single-Paragraph Mode, ignoring embedded B separators)
+// ---------------------------------------------------------------------------
+
+/// Bidi information of text treated as a single paragraph (matching `unicode_bidi::ParagraphBidiInfo`).
+pub struct ParagraphBidiInfo {
+    pub text: str,
+    pub original_classes: Vec<BidiClass>,
+    pub levels: Vec<Level>,
+    pub paragraph_level: Level,
+    pub is_pure_ltr: bool,
+}
+
+/// Analyze `text` as a single paragraph using Unicode 16.0.0 UCD data.
+pub fn ParagraphBidiInfo.new(text: str, default_para_level: Option<Level>) -> ParagraphBidiInfo {
+    let ds: HardcodedBidiData = HardcodedBidiData {}
+    ParagraphBidiInfo.new_with_data_source(ds, text, default_para_level)
+}
+
+/// Analyze `text` as a single paragraph using a custom [[BidiDataSource]].
+pub fn ParagraphBidiInfo.new_with_data_source<D: BidiDataSource>(
+    data_source: D,
+    text: str,
+    default_para_level: Option<Level>,
+) -> ParagraphBidiInfo {
+    let bytes: [u8] = text
+    let n: u64 = bytes.len()
+    let orig_u8: Vec<u8> = Vec.with_capacity(n)
+    let iso_stack: Vec<IsolateEntry> = Vec.new()
+
+    let para_level_opt: Option<Level> = default_para_level
+    let is_pure_ltr: bool = true
+    let has_isolates: bool = false
+
+    let i: u64 = 0u64
+    while i < n {
+        let dec: DecodedScalar = utf8_decode_at(bytes, i, n)
+        let cls: u8 = BidiDataSource.bidi_class_of(data_source, dec.cp).to_u8()
+        let j: u64 = 0u64
+        while j < dec.len {
+            orig_u8.push(cls)
+            j += 1u64
+        }
+
+        if cls == BC_L || cls == BC_R || cls == BC_AL {
+            if cls != BC_L { is_pure_ltr = false }
+            let iso_n: u64 = iso_stack.len()
+            if iso_n > 0u64 {
+                let top: IsolateEntry = iso_stack[iso_n - 1u64]
+                if orig_u8[top.start] == BC_FSI {
+                    let repl: u8 = if cls == BC_L { BC_LRI } else { BC_RLI }
+                    let k: u64 = 0u64
+                    while k < top.len {
+                        orig_u8[top.start + k] = repl
+                        k += 1u64
+                    }
+                }
+            } else if para_level_opt.is_none() {
+                para_level_opt = .Some(if cls != BC_L { RTL_LEVEL } else { LTR_LEVEL })
+            }
+        } else if cls == BC_AN || cls == BC_LRE || cls == BC_RLE || cls == BC_LRO || cls == BC_RLO {
+            is_pure_ltr = false
+        } else if cls == BC_RLI || cls == BC_LRI || cls == BC_FSI {
+            is_pure_ltr = false
+            has_isolates = true
+            iso_stack.push(IsolateEntry { start: i, len: dec.len })
+        } else if cls == BC_PDI {
+            let iso_n: u64 = iso_stack.len()
+            if iso_n > 0u64 { iso_stack.truncate(iso_n - 1u64) }
+        }
+        i += dec.len
+    }
+
+    let para_level: Level = para_level_opt ?? LTR_LEVEL
+    let pl_u8: u8 = para_level.number()
+    let lvl_u8: Vec<u8> = Vec.filled(n, pl_u8)
+
+    if n > 0u64 && !(pl_u8 == 0u8 && is_pure_ltr) {
+        let proc_u8: Vec<u8> = orig_u8.clone()
+        let runs_buf: Vec<LevelRun> = Vec.filled(n, LevelRun { start: 0u64, end: 0u64 })
+        let lvl_sl: [u8] = std.buf.slice_u8_mut(mut lvl_u8.items, 0u64, n)
+        let proc_sl: [u8] = std.buf.slice_u8_mut(mut proc_u8.items, 0u64, n)
+        let runs_sl: [LevelRun] = std.buf.slice_mut<LevelRun>(mut runs_buf.items, 0u64, n)
+
+        let run_count: u64 = explicit_compute_utf8(
+            bytes,
+            pl_u8,
+            orig_u8.view_of(),
+            mut lvl_sl,
+            mut proc_sl,
+            mut runs_sl,
+        )
+
+        let irs_runs_buf: Vec<LevelRun> = Vec.filled(run_count, LevelRun { start: 0u64, end: 0u64 })
+        let irs_meta_buf: Vec<IrsMeta> = Vec.filled(run_count, IrsMeta { run_off: 0u64, run_len: 0u64, sos: BC_L, eos: BC_L })
+        let irs_runs_sl: [LevelRun] = std.buf.slice_mut<LevelRun>(mut irs_runs_buf.items, 0u64, run_count)
+        let irs_meta_sl: [IrsMeta] = std.buf.slice_mut<IrsMeta>(mut irs_meta_buf.items, 0u64, run_count)
+
+        let seq_count: u64 = if !has_isolates {
+            irs_no_isolates(pl_u8, orig_u8.view_of(), lvl_sl, runs_sl, run_count, mut irs_runs_sl, mut irs_meta_sl)
+        } else {
+            let rn: Vec<u64> = Vec.filled(run_count, 0u64)
+            let sh: Vec<u64> = Vec.filled(run_count + 1u64, 0u64)
+            let st: Vec<u64> = Vec.filled(run_count + 1u64, 0u64)
+            let sc: Vec<u64> = Vec.filled(run_count + 1u64, 0u64)
+            let dh: Vec<u64> = Vec.filled(run_count, 0u64)
+            let rn_sl: [u64] = std.buf.slice_mut<u64>(mut rn.items, 0u64, run_count)
+            let sh_sl: [u64] = std.buf.slice_mut<u64>(mut sh.items, 0u64, run_count + 1u64)
+            let st_sl: [u64] = std.buf.slice_mut<u64>(mut st.items, 0u64, run_count + 1u64)
+            let sc_sl: [u64] = std.buf.slice_mut<u64>(mut sc.items, 0u64, run_count + 1u64)
+            let dh_sl: [u64] = std.buf.slice_mut<u64>(mut dh.items, 0u64, run_count)
+            irs_with_isolates(
+                pl_u8,
+                orig_u8.view_of(),
+                lvl_sl,
+                runs_sl,
+                run_count,
+                mut rn_sl,
+                mut sh_sl,
+                mut st_sl,
+                mut sc_sl,
+                mut dh_sl,
+                mut irs_runs_sl,
+                mut irs_meta_sl,
+            )
+        }
+
+        let pair_cap: u64 = (n >> 1u64) + 1u64
+        let pairs_buf: Vec<BracketPair> = Vec.filled(pair_cap, BracketPair { start: 0u64, end: 0u64, start_run: 0u64, end_run: 0u64 })
+        let pairs_sl: [BracketPair] = std.buf.slice_mut<BracketPair>(mut pairs_buf.items, 0u64, pair_cap)
+
+        let s: u64 = 0u64
+        while s < seq_count {
+            let meta: IrsMeta = irs_meta_sl[s]
+            let sr: [LevelRun] = irs_runs_sl[meta.run_off..meta.run_off + meta.run_len]
+            resolve_weak_utf8(bytes, sr, meta.sos, meta.eos, mut proc_sl)
+            resolve_neutral_utf8(data_source, bytes, sr, meta.sos, meta.eos, lvl_sl, orig_u8.view_of(), mut proc_sl, mut pairs_sl)
+            s += 1u64
+        }
+
+        resolve_levels_and_x9(pl_u8, orig_u8.view_of(), proc_sl, mut lvl_sl)
+    }
+
+    let original_classes: Vec<BidiClass> = Vec.with_capacity(n)
+    let levels: Vec<Level> = Vec.with_capacity(n)
+    let k: u64 = 0u64
+    while k < n {
+        original_classes.push(BidiClass.from_u8(orig_u8[k]))
+        levels.push(level_unchecked(lvl_u8[k]))
+        k += 1u64
+    }
+
+    ParagraphBidiInfo {
+        text: text.clone(),
+        original_classes,
+        levels,
+        paragraph_level: para_level,
+        is_pure_ltr,
+    }
+}
+
+/// Produce Rule L1 reordered levels for `line` in this single-paragraph `ParagraphBidiInfo`.
+pub fn ParagraphBidiInfo.reordered_levels(bi: ParagraphBidiInfo, line: LevelRun) -> Vec<Level> {
+    let total: u64 = bi.levels.len()
+    let out_u8: Vec<u8> = Vec.with_capacity(total)
+    let i: u64 = 0u64
+    while i < total {
+        out_u8.push(bi.levels[i].number())
+        i += 1u64
+    }
+    if line.start < line.end && line.end <= total {
+        let llen: u64 = line.end - line.start
+        let line_cls: Vec<u8> = Vec.with_capacity(llen)
+        let k: u64 = line.start
+        while k < line.end {
+            line_cls.push(bi.original_classes[k].to_u8())
+            k += 1u64
+        }
+        let text_bytes: [u8] = bi.text
+        let line_lvl_sl: [u8] = std.buf.slice_u8_mut(mut out_u8.items, line.start, line.end)
+        reorder_levels_utf8(
+            line_cls.view_of(),
+            mut line_lvl_sl,
+            text_bytes[line.start..line.end],
+            bi.paragraph_level.number(),
+        )
+    }
+    let out: Vec<Level> = Vec.with_capacity(total)
+    let j: u64 = 0u64
+    while j < total {
+        out.push(level_unchecked(out_u8[j]))
+        j += 1u64
+    }
+    out
+}
+
+/// Produce Rule L1 reordered levels, one per Unicode scalar value.
+pub fn ParagraphBidiInfo.reordered_levels_per_char(bi: ParagraphBidiInfo, line: LevelRun) -> Vec<Level> {
+    let lv: Vec<Level> = bi.reordered_levels(line)
+    let bytes: [u8] = bi.text
+    let n: u64 = bytes.len()
+    let out: Vec<Level> = Vec.new()
+    let i: u64 = 0u64
+    while i < n {
+        out.push(lv[i])
+        i += utf8_char_len_clamped(bytes, i, n)
+    }
+    out
+}
+
+/// Run Rules L1 & L2 on `line` and return `(reordered_levels, visual_runs)`.
+pub fn ParagraphBidiInfo.visual_runs(bi: ParagraphBidiInfo, line: LevelRun) -> VisualRuns {
+    let lv: Vec<Level> = bi.reordered_levels(line)
+    let total: u64 = lv.len()
+    if line.start >= line.end || line.end > total {
+        return VisualRuns { levels: lv, runs: [] }
+    }
+    let lv_u8: Vec<u8> = Vec.with_capacity(total)
+    let i: u64 = 0u64
+    while i < total {
+        lv_u8.push(lv[i].number())
+        i += 1u64
+    }
+    let llen: u64 = line.end - line.start
+    let runs_buf: Vec<LevelRun> = Vec.filled(llen, LevelRun { start: 0u64, end: 0u64 })
+    let runs_sl: [LevelRun] = std.buf.slice_mut<LevelRun>(mut runs_buf.items, 0u64, llen)
+    let rc: u64 = visual_runs_l2(lv_u8.view_of(), line.start, line.end, mut runs_sl)
+    runs_buf.truncate(rc)
+    VisualRuns { levels: lv, runs: runs_buf }
+}
+
+/// Reorder `line` into display order (Rules L1 & L2).
+pub fn ParagraphBidiInfo.reorder_line(bi: ParagraphBidiInfo, line: LevelRun) -> str {
+    let bytes: [u8] = bi.text
+    let total: u64 = bytes.len()
+    if line.start >= line.end || line.end > total {
+        return ""
+    }
+    if !has_rtl(bi.levels.view_of()[line.start..line.end]) {
+        return bi.text[line.start..line.end].clone()
+    }
+    let vr: VisualRuns = bi.visual_runs(line)
+    let any_rtl_run: bool = false
+    let r: u64 = 0u64
+    while r < vr.runs.len() {
+        if vr.levels[vr.runs[r].start].is_rtl() {
+            any_rtl_run = true
+            break
+        }
+        r += 1u64
+    }
+    if !any_rtl_run {
+        return bi.text[line.start..line.end].clone()
+    }
+    let lv_u8: Vec<u8> = Vec.with_capacity(vr.levels.len())
+    let i: u64 = 0u64
+    while i < vr.levels.len() {
+        lv_u8.push(vr.levels[i].number())
+        i += 1u64
+    }
+    let llen: u64 = line.end - line.start
+    let out_buf: Vec<u8> = Vec.filled(llen, 0u8)
+    let out_sl: [u8] = std.buf.slice_u8_mut(mut out_buf.items, 0u64, llen)
+    let _ = write_reordered_line_utf8(bytes, lv_u8.view_of(), vr.runs.view_of(), vr.runs.len(), mut out_sl)
+    std.text.from_utf8(out_buf) ?? bi.text[line.start..line.end].clone()
+}
+
+/// Rule L2 index permutation (convenience static wrapper around [[reorder_visual]]).
+pub fn ParagraphBidiInfo.reorder_visual(levels: [Level]) -> Vec<u64> {
+    reorder_visual(levels)
+}
+
+/// Returns `true` if `!bi.is_pure_ltr` (matching upstream `ParagraphBidiInfo::has_rtl`).
+@inline(always)
+pub fn ParagraphBidiInfo.has_rtl(bi: ParagraphBidiInfo) -> bool {
+    !bi.is_pure_ltr
+}
+
+/// Return the paragraph direction (`Ltr`, `Rtl`, or `Mixed`) from its resolved levels.
+@inline(always)
+pub fn ParagraphBidiInfo.direction(bi: ParagraphBidiInfo) -> Direction {
+    para_direction(bi.levels.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Lightweight Base Direction Queries (P2 & P3) — Zero Allocations
+// ---------------------------------------------------------------------------
+
+priv fn get_base_direction_bytes_impl<D: BidiDataSource>(
+    data_source: D,
+    bytes: [u8],
+    use_full_text: bool,
+    use_hardcoded: bool,
+) -> Direction {
+    let n: u64 = bytes.len()
+    let isolate_level: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b0: u8 = bytes[i]
+        let cls: u8 = if b0 < 0x80u8 && use_hardcoded {
+            i += 1u64
+            BMP_DATA[b0.to_u64()]
+        } else {
+            let dec: DecodedScalar = utf8_decode_at(bytes, i, n)
+            i += dec.len
+            if use_hardcoded {
+                bidi_class_u8(dec.cp)
+            } else {
+                BidiDataSource.bidi_class_of(data_source, dec.cp).to_u8()
+            }
+        }
+
+        if cls == BC_LRI || cls == BC_RLI || cls == BC_FSI {
+            isolate_level += 1u64
+        } else if cls == BC_PDI {
+            if isolate_level > 0u64 { isolate_level -= 1u64 }
+        } else if cls == BC_L {
+            if isolate_level == 0u64 { return .Ltr }
+        } else if cls == BC_R || cls == BC_AL {
+            if isolate_level == 0u64 { return .Rtl }
+        } else if cls == BC_B {
+            if !use_full_text {
+                break
+            } else {
+                isolate_level = 0u64
+            }
+        }
+    }
+    .Mixed
+}
+
+/// Get the UAX #9 base direction (`Ltr`, `Rtl`, or `Mixed` for all-neutral) of the first
+/// paragraph of UTF-8 byte slice `bytes` (Rules P2 & P3). Zero heap allocations.
+@inline(always)
+pub fn get_base_direction_bytes(bytes: [u8]) -> Direction {
+    let ds: HardcodedBidiData = HardcodedBidiData {}
+    get_base_direction_bytes_impl(ds, bytes, false, true)
+}
+
+/// Get the UAX #9 base direction across all paragraphs of UTF-8 byte slice `bytes`
+/// (continuing past all-neutral paragraphs). Zero heap allocations.
+@inline(always)
+pub fn get_base_direction_full_bytes(bytes: [u8]) -> Direction {
+    let ds: HardcodedBidiData = HardcodedBidiData {}
+    get_base_direction_bytes_impl(ds, bytes, true, true)
+}
+
+/// Get the UAX #9 base direction of the first paragraph of `text` (Rules P2 & P3). Zero heap allocations.
+@inline(always)
+pub fn get_base_direction(text: str) -> Direction {
+    let bytes: [u8] = text
+    get_base_direction_bytes(bytes)
+}
+
+/// Get the UAX #9 base direction of `text`, continuing past all-neutral paragraphs. Zero heap allocations.
+@inline(always)
+pub fn get_base_direction_full(text: str) -> Direction {
+    let bytes: [u8] = text
+    get_base_direction_full_bytes(bytes)
+}
+
+/// Get the UAX #9 base direction of the first paragraph of `text` with a custom [[BidiDataSource]].
+pub fn get_base_direction_with_data_source<D: BidiDataSource>(data_source: D, text: str) -> Direction {
+    let bytes: [u8] = text
+    get_base_direction_bytes_impl(data_source, bytes, false, false)
+}
+
+/// Get the UAX #9 base direction of `text` (all paragraphs) with a custom [[BidiDataSource]].
+pub fn get_base_direction_full_with_data_source<D: BidiDataSource>(data_source: D, text: str) -> Direction {
+    let bytes: [u8] = text
+    get_base_direction_bytes_impl(data_source, bytes, true, false)
+}

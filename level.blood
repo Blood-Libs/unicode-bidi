@@ -1,0 +1,302 @@
+/// UAX #9 Bidi embedding level (`Level`), `Direction`, `LevelRun`,
+/// `ParagraphInfo`, and `BidiError` definitions.
+namespace unicode_bidi
+
+/// Maximum explicit embedding depth (UAX #9 BD2 / X1-X8).
+pub const MAX_EXPLICIT_DEPTH: u8 = 125u8
+
+/// Maximum implicit embedding depth (UAX #9 I1-I2: `MAX_EXPLICIT_DEPTH + 1`).
+pub const MAX_IMPLICIT_DEPTH: u8 = 126u8
+
+/// Default left-to-right base level (`Level(0)`).
+pub const LTR_LEVEL: Level = Level { value: 0u8 }
+
+/// Default right-to-left base level (`Level(1)`).
+pub const RTL_LEVEL: Level = Level { value: 1u8 }
+
+/// Errors returned by fallible `Level` constructors/mutators and zero-allocation
+/// stack-buffer entry points.
+@derive(Copy, Eq, Hash)
+pub enum BidiError {
+    /// Embedding level outside the valid UAX #9 range (`0..=126` or `0..=125`).
+    OutOfRangeLevel { value: u8 },
+    /// Caller-supplied output slice was smaller than required.
+    BufferTooSmall { needed: u64, available: u64 },
+    /// Input paragraph exceeded the fixed stack-buffer limit (`STACK_MAX_BYTES`).
+    ParagraphTooLarge { len: u64, max: u64 },
+    /// Line range was invalid (`start > end` or `end > len`).
+    InvalidRange { start: u64, end: u64, len: u64 },
+}
+
+/// Text directionality reported by [[Paragraph.direction]],
+/// [[ParagraphBidiInfo.direction]], [[get_base_direction]], and [[get_base_direction_full]].
+@derive(Copy, Eq, Hash)
+pub enum Direction {
+    Ltr,
+    Rtl,
+    Mixed,
+}
+
+/// Half-open byte (UTF-8) or code-unit (UTF-16) span `[start, end)`.
+/// Represents a UAX #9 level run (BD7) or visual run (L2).
+@derive(Copy, Eq, Ord, Hash)
+pub struct LevelRun {
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Construct a [[LevelRun]] for `[start, end)`.
+@inline(always)
+pub fn LevelRun.new(start: u64, end: u64) -> LevelRun {
+    LevelRun { start, end }
+}
+
+/// Length of the run (`end - start`, or `0` if `end <= start`).
+@inline(always)
+pub fn LevelRun.len(v: LevelRun) -> u64 {
+    if v.end > v.start { v.end - v.start } else { 0u64 }
+}
+
+/// Returns `true` if `start >= end`.
+@inline(always)
+pub fn LevelRun.is_empty(v: LevelRun) -> bool {
+    v.end <= v.start
+}
+
+/// UAX #9 embedding level (`0..=126`). Even numbers denote LTR; odd numbers denote RTL.
+@derive(Copy, Eq, Ord, Hash)
+pub struct Level {
+    priv value: u8,
+}
+
+/// New LTR level with value `0`.
+@inline(always)
+pub fn Level.ltr() -> Level {
+    LTR_LEVEL
+}
+
+/// New RTL level with value `1`.
+@inline(always)
+pub fn Level.rtl() -> Level {
+    RTL_LEVEL
+}
+
+/// Maximum implicit depth (`126`).
+@inline(always)
+pub fn Level.max_implicit_depth() -> u8 {
+    MAX_IMPLICIT_DEPTH
+}
+
+/// Maximum explicit depth (`125`).
+@inline(always)
+pub fn Level.max_explicit_depth() -> u8 {
+    MAX_EXPLICIT_DEPTH
+}
+
+/// Create a new [[Level]], failing with [[BidiError.OutOfRangeLevel]] if `number > 126`.
+@inline(always)
+pub fn Level.new(number: u8) -> Level fails { BidiError } {
+    if number <= MAX_IMPLICIT_DEPTH {
+        Level { value: number }
+    } else {
+        fail .OutOfRangeLevel { value: number }
+    }
+}
+
+/// Create a new explicit [[Level]], failing with [[BidiError.OutOfRangeLevel]] if `number > 125`.
+@inline(always)
+pub fn Level.new_explicit(number: u8) -> Level fails { BidiError } {
+    if number <= MAX_EXPLICIT_DEPTH {
+        Level { value: number }
+    } else {
+        fail .OutOfRangeLevel { value: number }
+    }
+}
+
+/// Internal constructor for already-validated level numbers (`<= 126`).
+@inline(always)
+priv fn level_unchecked(number: u8) -> Level {
+    Level { value: number }
+}
+
+/// Numeric embedding level (`0..=126`).
+@inline(always)
+pub fn Level.number(v: Level) -> u8 {
+    v.value
+}
+
+/// Returns `true` if this level is left-to-right (even).
+@inline(always)
+pub fn Level.is_ltr(v: Level) -> bool {
+    (v.value & 1u8) == 0u8
+}
+
+/// Returns `true` if this level is right-to-left (odd).
+@inline(always)
+pub fn Level.is_rtl(v: Level) -> bool {
+    (v.value & 1u8) == 1u8
+}
+
+/// Raise this level by `amount`, failing if the result overflows or exceeds `126`.
+@inline(always)
+pub fn Level.raise(mut v: Level, amount: u8) fails { BidiError } {
+    let sum: u16 = v.value.to_u16() + amount.to_u16()
+    if sum <= MAX_IMPLICIT_DEPTH.to_u16() {
+        v.value = sum.to_u8()
+    } else {
+        fail .OutOfRangeLevel { value: if sum > 255u16 { 255u8 } else { sum.to_u8() } }
+    }
+}
+
+/// Raise this level by `amount`, failing if the result overflows or exceeds `125`.
+@inline(always)
+pub fn Level.raise_explicit(mut v: Level, amount: u8) fails { BidiError } {
+    let sum: u16 = v.value.to_u16() + amount.to_u16()
+    if sum <= MAX_EXPLICIT_DEPTH.to_u16() {
+        v.value = sum.to_u8()
+    } else {
+        fail .OutOfRangeLevel { value: if sum > 255u16 { 255u8 } else { sum.to_u8() } }
+    }
+}
+
+/// Lower this level by `amount`, failing if the result would drop below `0`.
+@inline(always)
+pub fn Level.lower(mut v: Level, amount: u8) fails { BidiError } {
+    if v.value >= amount {
+        v.value = v.value - amount
+    } else {
+        fail .OutOfRangeLevel { value: 0u8 }
+    }
+}
+
+/// The next LTR (even) level strictly greater than `v`, failing if `> 125`.
+@inline(always)
+pub fn Level.new_explicit_next_ltr(v: Level) -> Level fails { BidiError } {
+    let next: u8 = (v.value + 2u8) & 0xFEu8
+    Level.new_explicit(next)?
+}
+
+/// The next RTL (odd) level strictly greater than `v`, failing if `> 125`.
+@inline(always)
+pub fn Level.new_explicit_next_rtl(v: Level) -> Level fails { BidiError } {
+    let next: u8 = (v.value + 1u8) | 1u8
+    Level.new_explicit(next)?
+}
+
+/// The lowest RTL (odd) level greater than or equal to `v`, failing if `> 126`.
+@inline(always)
+pub fn Level.new_lowest_ge_rtl(v: Level) -> Level fails { BidiError } {
+    Level.new(v.value | 1u8)?
+}
+
+/// Generate a strong `BidiClass` (`L` or `R`) from this level (UAX #9 X10 & N2).
+@inline(always)
+pub fn Level.bidi_class(v: Level) -> BidiClass {
+    if v.is_rtl() { .R } else { .L }
+}
+
+/// Compact `u8` tag for [[Level.bidi_class]].
+@inline(always)
+priv fn level_u8_to_bc(lv: u8) -> u8 {
+    if (lv & 1u8) == 1u8 { BC_R } else { BC_L }
+}
+
+/// Build a `Vec<Level>` from a slice of raw level numbers (`0..=126`).
+pub fn Level.vec(vals: [u8]) -> Vec<Level> fails { BidiError } {
+    let n: u64 = vals.len()
+    let out: Vec<Level> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(Level.new(vals[i])?)
+        i += 1u64
+    }
+    out
+}
+
+/// Returns `true` if any level in `levels` is RTL (odd).
+@inline(always)
+pub fn has_rtl(levels: [Level]) -> bool {
+    let n: u64 = levels.len()
+    let i: u64 = 0u64
+    while i < n {
+        if (levels[i].value & 1u8) != 0u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Fast SIMD-accelerated check whether any byte in raw `levels` has bit 0 set (RTL).
+@inline(always)
+priv fn has_rtl_u8(levels: [u8], start: u64, end: u64) -> bool {
+    let i: u64 = start
+    if end - i >= 32u64 {
+        let lim32: u64 = end - 32u64
+        let one32: simd<u8, 32> = std.simd.u8x32.splat(1u8)
+        let zero32: simd<u8, 32> = std.simd.u8x32.splat(0u8)
+        while i <= lim32 {
+            let v: simd<u8, 32> = std.simd.u8x32.load(levels, i)
+            if ((v & one32) != zero32).bitmask() != 0u32 {
+                return true
+            }
+            i += 32u64
+        }
+    }
+    if end - i >= 16u64 {
+        let one16: simd<u8, 16> = std.simd.u8x16.splat(1u8)
+        let zero16: simd<u8, 16> = std.simd.u8x16.splat(0u8)
+        let v: simd<u8, 16> = std.simd.u8x16.load(levels, i)
+        if ((v & one16) != zero16).bitmask() != 0u32 {
+            return true
+        }
+        i += 16u64
+    }
+    while i < end {
+        if (levels[i] & 1u8) != 0u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Bidi boundary and embedding level information for a single paragraph (UAX #9 BD4).
+@derive(Copy, Eq, Hash)
+pub struct ParagraphInfo {
+    /// Paragraph boundaries within the source text (`[start, end)`).
+    pub range: LevelRun,
+    /// Resolved paragraph embedding level (`0` or `1`, or caller-forced default).
+    pub level: Level,
+}
+
+/// Length of the paragraph in source code units (UTF-8 bytes or UTF-16 code units).
+@inline(always)
+pub fn ParagraphInfo.len(v: ParagraphInfo) -> u64 {
+    v.range.len()
+}
+
+/// Returns `true` if the paragraph has zero length.
+@inline(always)
+pub fn ParagraphInfo.is_empty(v: ParagraphInfo) -> bool {
+    v.range.is_empty()
+}
+
+/// Compute the directionality (`Ltr`, `Rtl`, or `Mixed`) of a slice of resolved levels.
+pub fn para_direction(levels: [Level]) -> Direction {
+    let ltr: bool = false
+    let rtl: bool = false
+    let n: u64 = levels.len()
+    let i: u64 = 0u64
+    while i < n {
+        if (levels[i].value & 1u8) == 0u8 {
+            ltr = true
+            if rtl { return .Mixed }
+        } else {
+            rtl = true
+            if ltr { return .Mixed }
+        }
+        i += 1u64
+    }
+    if ltr { .Ltr } else { .Rtl }
+}

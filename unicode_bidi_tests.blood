@@ -1,0 +1,1004 @@
+/// Comprehensive UAX #9 unit and conformance test suite porting all upstream
+/// `unicode-bidi 0.3.18` tests (`char_data`, `level`, `prepare`, `lib`, `utf16`)
+/// plus deep coverage of P1-P3, X1-X10, W1-W7, N0-N2, I1-I2, L1-L2, SIMD ASCII
+/// fast paths, custom `BidiDataSource`, and cross-API consistency.
+namespace unicode_bidi
+
+// ---------------------------------------------------------------------------
+// Test Helpers
+// ---------------------------------------------------------------------------
+
+priv fn assert_levels_eq(got: [Level], expected: [u8]) {
+    assert got.len() == expected.len()
+    let i: u64 = 0u64
+    while i < got.len() {
+        assert got[i].number() == expected[i]
+        i += 1u64
+    }
+}
+
+priv fn assert_classes_eq(got: [BidiClass], expected: [BidiClass]) {
+    assert got.len() == expected.len()
+    let i: u64 = 0u64
+    while i < got.len() {
+        assert got[i] == expected[i]
+        i += 1u64
+    }
+}
+
+priv fn assert_runs_eq(got: [LevelRun], expected: [LevelRun]) {
+    assert got.len() == expected.len()
+    let i: u64 = 0u64
+    while i < got.len() {
+        assert got[i] == expected[i]
+        i += 1u64
+    }
+}
+
+priv fn assert_u16_eq(got: [u16], expected: [u16]) {
+    assert got.len() == expected.len()
+    let i: u64 = 0u64
+    while i < got.len() {
+        assert got[i] == expected[i]
+        i += 1u64
+    }
+}
+
+priv fn reorder_paras(text: str) -> Vec<str> {
+    let info: BidiInfo = BidiInfo.new(text, .None)
+    let out: Vec<str> = Vec.with_capacity(info.paragraphs.len())
+    let i: u64 = 0u64
+    while i < info.paragraphs.len() {
+        let p: ParagraphInfo = info.paragraphs[i]
+        out.push(info.reorder_line(p, p.range))
+        i += 1u64
+    }
+    out
+}
+
+priv fn reorder_paras_u16(text: [u16]) -> Vec<Vec<u16>> {
+    let info: BidiInfoU16 = BidiInfoU16.new(text, .None)
+    let out: Vec<Vec<u16>> = Vec.with_capacity(info.paragraphs.len())
+    let i: u64 = 0u64
+    while i < info.paragraphs.len() {
+        let p: ParagraphInfo = info.paragraphs[i]
+        out.push(info.reorder_line(p, p.range))
+        i += 1u64
+    }
+    out
+}
+
+priv fn assert_reorder_both(text: str, expected: [str]) {
+    let got: Vec<str> = reorder_paras(text)
+    assert got.len() == expected.len()
+    let u16_in: Vec<u16> = to_utf16(text)
+    let got_u16: Vec<Vec<u16>> = reorder_paras_u16(u16_in.view_of())
+    assert got_u16.len() == expected.len()
+    let i: u64 = 0u64
+    while i < expected.len() {
+        assert got[i] == expected[i]
+        let exp_u16: Vec<u16> = to_utf16(expected[i])
+        assert_u16_eq(got_u16[i].view_of(), exp_u16.view_of())
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. char_data::tests (BidiClass & BidiBrackets)
+// ---------------------------------------------------------------------------
+
+test "char_data_ascii" {
+    assert bidi_class(0x0000u32) == .BN
+    assert bidi_class(0x0009u32) == .S
+    assert bidi_class(0x000Au32) == .B
+    assert bidi_class(0x000Du32) == .B
+    assert bidi_class(0x0020u32) == .WS
+    assert bidi_class(0x0024u32) == .ET
+    assert bidi_class(0x002Bu32) == .ES
+    assert bidi_class(0x002Cu32) == .CS
+    assert bidi_class(0x002Du32) == .ES
+    assert bidi_class(0x0030u32) == .EN
+    assert bidi_class(0x0040u32) == .ON
+    assert bidi_class(0x0041u32) == .L
+    assert bidi_class(0x0062u32) == .L
+    assert bidi_class(0x007Fu32) == .BN
+}
+
+test "char_data_bmp" {
+    // Hebrew
+    assert bidi_class(0x0590u32) == .R
+    assert bidi_class(0x05D0u32) == .R
+    assert bidi_class(0x05D1u32) == .R
+    assert bidi_class(0x05FFu32) == .R
+
+    // Arabic
+    assert bidi_class(0x0600u32) == .AN
+    assert bidi_class(0x0627u32) == .AL
+    assert bidi_class(0x07BFu32) == .AL
+
+    // Default R + Arabic Extras
+    assert bidi_class(0x07C0u32) == .R
+    assert bidi_class(0x085Fu32) == .R
+    assert bidi_class(0x0860u32) == .AL
+    assert bidi_class(0x0870u32) == .AL
+    assert bidi_class(0x089Fu32) == .NSM
+    assert bidi_class(0x08A0u32) == .AL
+    assert bidi_class(0x08FFu32) == .NSM
+
+    // Default ET
+    assert bidi_class(0x20A0u32) == .ET
+    assert bidi_class(0x20CFu32) == .ET
+
+    // Format controls
+    assert bidi_class(CHAR_ALM) == .AL
+    assert bidi_class(CHAR_LRM) == .L
+    assert bidi_class(CHAR_RLM) == .R
+    assert bidi_class(CHAR_LRE) == .LRE
+    assert bidi_class(CHAR_RLE) == .RLE
+    assert bidi_class(CHAR_PDF) == .PDF
+    assert bidi_class(CHAR_LRO) == .LRO
+    assert bidi_class(CHAR_RLO) == .RLO
+    assert bidi_class(CHAR_LRI) == .LRI
+    assert bidi_class(CHAR_RLI) == .RLI
+    assert bidi_class(CHAR_FSI) == .FSI
+    assert bidi_class(CHAR_PDI) == .PDI
+
+    // Arabic Presentation Forms
+    assert bidi_class(0xFB1Du32) == .R
+    assert bidi_class(0xFB4Fu32) == .R
+    assert bidi_class(0xFB50u32) == .AL
+    assert bidi_class(0xFDCFu32) == .ON
+    assert bidi_class(0xFDF0u32) == .AL
+    assert bidi_class(0xFDFFu32) == .ON
+    assert bidi_class(0xFE70u32) == .AL
+    assert bidi_class(0xFEFEu32) == .AL
+    assert bidi_class(0xFEFFu32) == .BN
+
+    // Noncharacters
+    assert bidi_class(0xFDD0u32) == .L
+    assert bidi_class(0xFDD1u32) == .L
+    assert bidi_class(0xFDEEu32) == .L
+    assert bidi_class(0xFDEFu32) == .L
+    assert bidi_class(0xFFFEu32) == .L
+    assert bidi_class(0xFFFFu32) == .L
+}
+
+test "char_data_smp_and_high_planes" {
+    assert bidi_class(0x10800u32) == .R
+    assert bidi_class(0x10FFFu32) == .R
+    assert bidi_class(0x1E800u32) == .R
+    assert bidi_class(0x1EDFFu32) == .R
+    assert bidi_class(0x1EE00u32) == .AL
+    assert bidi_class(0x1EEFFu32) == .AL
+    assert bidi_class(0x1EF00u32) == .R
+    assert bidi_class(0x1EFFFu32) == .R
+    assert bidi_class(0x1F600u32) == .ON
+    assert bidi_class(0x1FBF0u32) == .EN
+
+    // Unassigned / CJK planes
+    assert bidi_class(0x30000u32) == .L
+    assert bidi_class(0x40000u32) == .L
+    assert bidi_class(0x50000u32) == .L
+    assert bidi_class(0x60000u32) == .L
+    assert bidi_class(0x70000u32) == .L
+    assert bidi_class(0x80000u32) == .L
+    assert bidi_class(0x90000u32) == .L
+    assert bidi_class(0xA0000u32) == .L
+
+    // Plane 14 tags & variation selectors
+    assert bidi_class(0xE0001u32) == .BN
+    assert bidi_class(0xE0020u32) == .BN
+    assert bidi_class(0xE007Fu32) == .BN
+    assert bidi_class(0xE0080u32) == .L
+    assert bidi_class(0xE0100u32) == .NSM
+    assert bidi_class(0xE01EFu32) == .NSM
+    assert bidi_class(0xE01F0u32) == .L
+    assert bidi_class(0x10FFFFu32) == .L
+}
+
+test "char_data_bidi_brackets" {
+    assert bidi_matched_opening_bracket(0x28u32) == .Some(BidiMatchedOpeningBracket { opening: 0x28u32, is_open: true })
+    assert bidi_matched_opening_bracket(0x29u32) == .Some(BidiMatchedOpeningBracket { opening: 0x28u32, is_open: false })
+    assert bidi_matched_opening_bracket(0x5Bu32) == .Some(BidiMatchedOpeningBracket { opening: 0x5Bu32, is_open: true })
+    assert bidi_matched_opening_bracket(0x5Du32) == .Some(BidiMatchedOpeningBracket { opening: 0x5Bu32, is_open: false })
+    assert bidi_matched_opening_bracket(0x7Bu32) == .Some(BidiMatchedOpeningBracket { opening: 0x7Bu32, is_open: true })
+    assert bidi_matched_opening_bracket(0x7Du32) == .Some(BidiMatchedOpeningBracket { opening: 0x7Bu32, is_open: false })
+    assert bidi_matched_opening_bracket(0x41u32) == .None
+
+    // Canonical normalization: U+2329 / U+232A -> U+3008
+    assert bidi_matched_opening_bracket(0x2329u32) == .Some(BidiMatchedOpeningBracket { opening: 0x3008u32, is_open: true })
+    assert bidi_matched_opening_bracket(0x232Au32) == .Some(BidiMatchedOpeningBracket { opening: 0x3008u32, is_open: false })
+    assert bidi_matched_opening_bracket(0x3008u32) == .Some(BidiMatchedOpeningBracket { opening: 0x3008u32, is_open: true })
+    assert bidi_matched_opening_bracket(0x3009u32) == .Some(BidiMatchedOpeningBracket { opening: 0x3008u32, is_open: false })
+
+    // Crossed BMP pairs U+298D..U+2990
+    assert bidi_matched_opening_bracket(0x298Du32) == .Some(BidiMatchedOpeningBracket { opening: 0x298Du32, is_open: true })
+    assert bidi_matched_opening_bracket(0x2990u32) == .Some(BidiMatchedOpeningBracket { opening: 0x298Du32, is_open: false })
+    assert bidi_matched_opening_bracket(0x298Fu32) == .Some(BidiMatchedOpeningBracket { opening: 0x298Fu32, is_open: true })
+    assert bidi_matched_opening_bracket(0x298Eu32) == .Some(BidiMatchedOpeningBracket { opening: 0x298Fu32, is_open: false })
+
+    // Fullwidth & edge brackets
+    assert bidi_matched_opening_bracket(0x0F3Au32) == .Some(BidiMatchedOpeningBracket { opening: 0x0F3Au32, is_open: true })
+    assert bidi_matched_opening_bracket(0xFF62u32) == .Some(BidiMatchedOpeningBracket { opening: 0xFF62u32, is_open: true })
+    assert bidi_matched_opening_bracket(0xFF63u32) == .Some(BidiMatchedOpeningBracket { opening: 0xFF62u32, is_open: false })
+    assert bidi_matched_opening_bracket(0xFF64u32) == .None
+    assert bidi_matched_opening_bracket(0x1F600u32) == .None
+}
+
+// ---------------------------------------------------------------------------
+// 2. level::tests
+// ---------------------------------------------------------------------------
+
+test "level_constructors_and_predicates" {
+    assert Level.new(0u8)? == LTR_LEVEL
+    assert Level.new(1u8)? == RTL_LEVEL
+    assert Level.new(125u8)?.number() == 125u8
+    assert Level.new(126u8)?.number() == 126u8
+    assert (try Level.new(127u8)).is_err()
+    assert (try Level.new(255u8)).is_err()
+
+    assert Level.new_explicit(0u8)? == LTR_LEVEL
+    assert Level.new_explicit(125u8)?.number() == 125u8
+    assert (try Level.new_explicit(126u8)).is_err()
+
+    assert Level.new(0u8)?.is_ltr()
+    assert !Level.new(1u8)?.is_ltr()
+    assert Level.new(10u8)?.is_ltr()
+    assert !Level.new(11u8)?.is_ltr()
+    assert Level.new(124u8)?.is_ltr()
+    assert Level.new(125u8)?.is_rtl()
+    assert Level.new(126u8)?.is_ltr()
+}
+
+test "level_mutators_and_helpers" {
+    let lv: Level = Level.ltr()
+    lv.raise(100u8)?
+    assert lv.number() == 100u8
+    lv.raise(26u8)?
+    assert lv.number() == 126u8
+    assert (try lv.raise(1u8)).is_err()
+    assert (try lv.raise(250u8)).is_err()
+    assert lv.number() == 126u8
+
+    let lv2: Level = Level.ltr()
+    lv2.raise_explicit(100u8)?
+    lv2.raise_explicit(25u8)?
+    assert lv2.number() == 125u8
+    assert (try lv2.raise_explicit(1u8)).is_err()
+
+    let lv3: Level = Level.rtl()
+    lv3.lower(1u8)?
+    assert lv3.number() == 0u8
+    assert (try lv3.lower(1u8)).is_err()
+
+    assert Level.ltr().new_explicit_next_ltr()?.number() == 2u8
+    assert Level.ltr().new_explicit_next_rtl()?.number() == 1u8
+    assert Level.rtl().new_explicit_next_ltr()?.number() == 2u8
+    assert Level.rtl().new_explicit_next_rtl()?.number() == 3u8
+    assert Level.new(124u8)?.new_explicit_next_rtl()?.number() == 125u8
+    assert (try Level.new(124u8)?.new_explicit_next_ltr()).is_err()
+    assert Level.ltr().new_lowest_ge_rtl()?.number() == 1u8
+    assert Level.rtl().new_lowest_ge_rtl()?.number() == 1u8
+
+    let v0: Vec<Level> = Level.vec([0u8, 0u8, 0u8])?
+    assert !has_rtl(v0.view_of())
+    let v1: Vec<Level> = Level.vec([0u8, 1u8, 0u8])?
+    assert has_rtl(v1.view_of())
+    let v2: Vec<Level> = Level.vec([0u8, 2u8, 0u8])?
+    assert !has_rtl(v2.view_of())
+    let v3: Vec<Level> = Level.vec([0u8, 125u8, 0u8])?
+    assert has_rtl(v3.view_of())
+    let v4: Vec<Level> = Level.vec([0u8, 126u8, 0u8])?
+    assert !has_rtl(v4.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// 3. prepare::tests (BD13 & X10)
+// ---------------------------------------------------------------------------
+
+test "prepare_removed_by_x9" {
+    assert BidiClass.RLE.is_removed_by_x9()
+    assert BidiClass.LRE.is_removed_by_x9()
+    assert BidiClass.RLO.is_removed_by_x9()
+    assert BidiClass.LRO.is_removed_by_x9()
+    assert BidiClass.PDF.is_removed_by_x9()
+    assert BidiClass.BN.is_removed_by_x9()
+    assert !BidiClass.L.is_removed_by_x9()
+    assert !BidiClass.R.is_removed_by_x9()
+    assert !BidiClass.AL.is_removed_by_x9()
+    assert !BidiClass.LRI.is_removed_by_x9()
+    assert !BidiClass.RLI.is_removed_by_x9()
+    assert !BidiClass.FSI.is_removed_by_x9()
+    assert !BidiClass.PDI.is_removed_by_x9()
+}
+
+test "prepare_isolating_run_sequences_bd13_and_x10" {
+    // X10 Example 2: text1 RLI text2 LRI text3 PDI text4 PDI RLI text5 PDI text6
+    // classes:       L     RLI L     LRI L     PDI L     PDI RLI L     PDI L
+    // levels:        0     0   1     1   2     1   1     0   0   1     0   0
+    let porig: [u8; 12] = [BC_L, BC_RLI, BC_L, BC_LRI, BC_L, BC_PDI, BC_L, BC_PDI, BC_RLI, BC_L, BC_PDI, BC_L]
+    let plevels: [u8; 12] = [0u8, 0u8, 1u8, 1u8, 2u8, 1u8, 1u8, 0u8, 0u8, 1u8, 0u8, 0u8]
+    let runs: [LevelRun; 7] = [
+        LevelRun.new(0u64, 2u64),
+        LevelRun.new(2u64, 4u64),
+        LevelRun.new(4u64, 5u64),
+        LevelRun.new(5u64, 7u64),
+        LevelRun.new(7u64, 9u64),
+        LevelRun.new(9u64, 10u64),
+        LevelRun.new(10u64, 12u64),
+    ]
+    let rn: [u64; 7] = [0u64; 7]
+    let sh: [u64; 8] = [0u64; 8]
+    let st: [u64; 8] = [0u64; 8]
+    let sc: [u64; 8] = [0u64; 8]
+    let dh: [u64; 7] = [0u64; 7]
+    let irs_runs: [LevelRun; 7] = [LevelRun.new(0u64, 0u64); 7]
+    let irs_meta: [IrsMeta; 7] = [IrsMeta { run_off: 0u64, run_len: 0u64, sos: BC_L, eos: BC_L }; 7]
+
+    let seq_count: u64 = irs_with_isolates(
+        0u8, porig, plevels, runs, 7u64,
+        mut rn, mut sh, mut st, mut sc, mut dh,
+        mut irs_runs, mut irs_meta,
+    )
+    assert seq_count == 4u64
+    // Verify each expected sequence is present with exact sos/eos
+    let found0: bool = false
+    let found1: bool = false
+    let found2: bool = false
+    let found3: bool = false
+    let s: u64 = 0u64
+    while s < seq_count {
+        let m: IrsMeta = irs_meta[s]
+        let first_start: u64 = irs_runs[m.run_off].start
+        if first_start == 0u64 {
+            assert m.run_len == 3u64
+            assert irs_runs[m.run_off] == LevelRun.new(0u64, 2u64)
+            assert irs_runs[m.run_off + 1u64] == LevelRun.new(7u64, 9u64)
+            assert irs_runs[m.run_off + 2u64] == LevelRun.new(10u64, 12u64)
+            assert m.sos == BC_L && m.eos == BC_L
+            found0 = true
+        } else if first_start == 2u64 {
+            assert m.run_len == 2u64
+            assert irs_runs[m.run_off] == LevelRun.new(2u64, 4u64)
+            assert irs_runs[m.run_off + 1u64] == LevelRun.new(5u64, 7u64)
+            assert m.sos == BC_R && m.eos == BC_R
+            found1 = true
+        } else if first_start == 4u64 {
+            assert m.run_len == 1u64
+            assert irs_runs[m.run_off] == LevelRun.new(4u64, 5u64)
+            assert m.sos == BC_L && m.eos == BC_L
+            found2 = true
+        } else if first_start == 9u64 {
+            assert m.run_len == 1u64
+            assert irs_runs[m.run_off] == LevelRun.new(9u64, 10u64)
+            assert m.sos == BC_R && m.eos == BC_R
+            found3 = true
+        }
+        s += 1u64
+    }
+    assert found0 && found1 && found2 && found3
+}
+
+// ---------------------------------------------------------------------------
+// 4. Upstream lib.rs Core Tests (UTF-8 + UTF-16)
+// ---------------------------------------------------------------------------
+
+test "utf16_text_source_surrogates" {
+    let text: [u16; 10] = [0x41u16, 0xD801u16, 0xDC01u16, 0x20u16, 0xD800u16, 0x20u16, 0xDFFFu16, 0x20u16, 0xDC00u16, 0xD800u16]
+    assert utf16_char_at(text, 0u64) == .Some(Utf16Char { cp: 0x41u32, len: 1u64 })
+    assert utf16_char_at(text, 1u64) == .Some(Utf16Char { cp: 0x10401u32, len: 2u64 })
+    assert utf16_char_at(text, 2u64) == .None
+    assert utf16_char_at(text, 3u64) == .Some(Utf16Char { cp: 0x20u32, len: 1u64 })
+    assert utf16_char_at(text, 4u64) == .Some(Utf16Char { cp: 0xFFFDu32, len: 1u64 })
+    assert utf16_char_at(text, 5u64) == .Some(Utf16Char { cp: 0x20u32, len: 1u64 })
+    assert utf16_char_at(text, 6u64) == .Some(Utf16Char { cp: 0xFFFDu32, len: 1u64 })
+    assert utf16_char_at(text, 7u64) == .Some(Utf16Char { cp: 0x20u32, len: 1u64 })
+    assert utf16_char_at(text, 8u64) == .Some(Utf16Char { cp: 0xFFFDu32, len: 1u64 })
+    assert utf16_char_at(text, 9u64) == .Some(Utf16Char { cp: 0xFFFDu32, len: 1u64 })
+    assert utf16_char_at(text, 10u64) == .None
+}
+
+test "initial_text_info_utf8_and_utf16" {
+    let i1: InitialInfo = InitialInfo.new("a1", .None)
+    assert_classes_eq(i1.original_classes.view_of(), [.L, .EN])
+    assert i1.paragraphs.len() == 1u64
+    assert i1.paragraphs[0u64] == ParagraphInfo { range: LevelRun.new(0u64, 2u64), level: LTR_LEVEL }
+
+    let i2: InitialInfo = InitialInfo.new("\u{0639} \u{05D0}", .None)
+    assert_classes_eq(i2.original_classes.view_of(), [.AL, .AL, .WS, .R, .R])
+    assert i2.paragraphs[0u64] == ParagraphInfo { range: LevelRun.new(0u64, 5u64), level: RTL_LEVEL }
+
+    let i3: InitialInfo = InitialInfo.new("\u{10A00}\u{12000}\u{1E900}", .None)
+    assert_classes_eq(i3.original_classes.view_of(), [.R, .R, .R, .R, .L, .L, .L, .L, .R, .R, .R, .R])
+    assert i3.paragraphs[0u64] == ParagraphInfo { range: LevelRun.new(0u64, 12u64), level: RTL_LEVEL }
+
+    let u16_3: Vec<u16> = to_utf16("\u{10A00}\u{12000}\u{1E900}")
+    let i3_16: InitialInfoU16 = InitialInfoU16.new(u16_3.view_of(), .None)
+    assert_classes_eq(i3_16.original_classes.view_of(), [.R, .R, .L, .L, .R, .R])
+    assert i3_16.paragraphs[0u64] == ParagraphInfo { range: LevelRun.new(0u64, 6u64), level: RTL_LEVEL }
+
+    let i4: InitialInfo = InitialInfo.new("a\u{2029}b", .None)
+    assert_classes_eq(i4.original_classes.view_of(), [.L, .B, .B, .B, .L])
+    assert i4.paragraphs.len() == 2u64
+    assert i4.paragraphs[0u64] == ParagraphInfo { range: LevelRun.new(0u64, 4u64), level: LTR_LEVEL }
+    assert i4.paragraphs[1u64] == ParagraphInfo { range: LevelRun.new(4u64, 5u64), level: LTR_LEVEL }
+
+    let i5: InitialInfo = InitialInfo.new("\u{2068}\u{05D0}\u{2069}a", .None)
+    assert_classes_eq(i5.original_classes.view_of(), [.RLI, .RLI, .RLI, .R, .R, .PDI, .PDI, .PDI, .L])
+    assert i5.paragraphs[0u64] == ParagraphInfo { range: LevelRun.new(0u64, 9u64), level: LTR_LEVEL }
+}
+
+test "process_text_upstream_suite" {
+    // 1. Empty with RTL default
+    let b0: BidiInfo = BidiInfo.new("", .Some(RTL_LEVEL))
+    assert b0.levels.is_empty() && b0.paragraphs.is_empty()
+    let pb0: ParagraphBidiInfo = ParagraphBidiInfo.new("", .Some(RTL_LEVEL))
+    assert pb0.paragraph_level == RTL_LEVEL && pb0.is_pure_ltr
+
+    // 2. abc123
+    let b1: BidiInfo = BidiInfo.new("abc123", .Some(LTR_LEVEL))
+    assert_levels_eq(b1.levels.view_of(), [0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    assert_classes_eq(b1.original_classes.view_of(), [.L, .L, .L, .EN, .EN, .EN])
+
+    // 3. abc + Hebrew (LTR base)
+    let b2: BidiInfo = BidiInfo.new("abc \u{05D0}\u{05D1}\u{05D2}", .Some(LTR_LEVEL))
+    assert_levels_eq(b2.levels.view_of(), [0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8])
+
+    // 4. abc + Hebrew (RTL base)
+    let b3: BidiInfo = BidiInfo.new("abc \u{05D0}\u{05D1}\u{05D2}", .Some(RTL_LEVEL))
+    assert_levels_eq(b3.levels.view_of(), [2u8, 2u8, 2u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8])
+
+    // 5. Hebrew + abc (LTR base vs auto)
+    let b4: BidiInfo = BidiInfo.new("\u{05D0}\u{05D1}\u{05D2} abc", .Some(LTR_LEVEL))
+    assert_levels_eq(b4.levels.view_of(), [1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8])
+    let b5: BidiInfo = BidiInfo.new("\u{05D0}\u{05D1}\u{05D2} abc", .None)
+    assert_levels_eq(b5.levels.view_of(), [1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 2u8, 2u8, 2u8])
+
+    // 6. Arabic + digits + Hebrew
+    let b6: BidiInfo = BidiInfo.new("\u{063A}2\u{0638} \u{05D0}2\u{05D2}", .Some(LTR_LEVEL))
+    assert_levels_eq(b6.levels.view_of(), [1u8, 1u8, 2u8, 1u8, 1u8, 1u8, 1u8, 1u8, 2u8, 1u8, 1u8])
+
+    // 7. Multi-paragraph "a א.\nג"
+    let b7: BidiInfo = BidiInfo.new("a \u{05D0}.\n\u{05D2}", .None)
+    assert_levels_eq(b7.levels.view_of(), [0u8, 0u8, 1u8, 1u8, 0u8, 0u8, 1u8, 1u8])
+    assert b7.paragraphs.len() == 2u64
+    assert b7.paragraphs[0u64] == ParagraphInfo { range: LevelRun.new(0u64, 6u64), level: LTR_LEVEL }
+    assert b7.paragraphs[1u64] == ParagraphInfo { range: LevelRun.new(6u64, 8u64), level: RTL_LEVEL }
+
+    // 8. BidiTest:69635 (AL ET EN)
+    let b8: BidiInfo = BidiInfo.new("\u{060B}\u{20CF}\u{06F9}", .None)
+    assert_levels_eq(b8.levels.view_of(), [1u8, 1u8, 1u8, 1u8, 1u8, 2u8, 2u8])
+    let u16_8: Vec<u16> = to_utf16("\u{060B}\u{20CF}\u{06F9}")
+    let b8_16: BidiInfoU16 = BidiInfoU16.new(u16_8.view_of(), .None)
+    assert_levels_eq(b8_16.levels.view_of(), [1u8, 1u8, 2u8])
+}
+
+test "paragraph_bidi_info_embedded_separators" {
+    let p1: ParagraphBidiInfo = ParagraphBidiInfo.new("a \u{05D0}.\n\u{05D2}", .None)
+    assert_levels_eq(p1.levels.view_of(), [0u8, 0u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8])
+    assert p1.paragraph_level == LTR_LEVEL && !p1.is_pure_ltr
+
+    let p2: ParagraphBidiInfo = ParagraphBidiInfo.new("\u{05D1} a.\nb.", .None)
+    assert_levels_eq(p2.levels.view_of(), [1u8, 1u8, 1u8, 2u8, 2u8, 2u8, 2u8, 1u8])
+    assert p2.paragraph_level == RTL_LEVEL && !p2.is_pure_ltr
+
+    let p3: ParagraphBidiInfo = ParagraphBidiInfo.new("a \u{05D0}.\t\u{05D2}", .None)
+    assert_levels_eq(p3.levels.view_of(), [0u8, 0u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8])
+
+    let p4: ParagraphBidiInfo = ParagraphBidiInfo.new("\u{05D1} a.\tb.", .None)
+    assert_levels_eq(p4.levels.view_of(), [1u8, 1u8, 1u8, 2u8, 2u8, 2u8, 2u8, 1u8])
+}
+
+test "bidi_info_has_rtl_upstream" {
+    assert !BidiInfo.new("123", .None).has_rtl()
+    assert !BidiInfo.new("123", .Some(LTR_LEVEL)).has_rtl()
+    assert !BidiInfo.new("123", .Some(RTL_LEVEL)).has_rtl()
+    assert !BidiInfo.new("abc", .None).has_rtl()
+    assert !BidiInfo.new("abc", .Some(LTR_LEVEL)).has_rtl()
+    assert !BidiInfo.new("abc", .Some(RTL_LEVEL)).has_rtl()
+    assert !BidiInfo.new("abc 123", .None).has_rtl()
+    assert !BidiInfo.new("abc\n123", .None).has_rtl()
+
+    assert BidiInfo.new("\u{05D0}\u{05D1}\u{05BC}\u{05D2}", .None).has_rtl()
+    assert BidiInfo.new("\u{05D0}\u{05D1}\u{05BC}\u{05D2}", .Some(LTR_LEVEL)).has_rtl()
+    assert BidiInfo.new("\u{05D0}\u{05D1}\u{05BC}\u{05D2}", .Some(RTL_LEVEL)).has_rtl()
+    assert BidiInfo.new("abc \u{05D0}\u{05D1}\u{05BC}\u{05D2}", .None).has_rtl()
+    assert BidiInfo.new("abc\n\u{05D0}\u{05D1}\u{05BC}\u{05D2}", .None).has_rtl()
+    assert BidiInfo.new("\u{05D0}\u{05D1}\u{05BC}\u{05D2} abc", .None).has_rtl()
+    assert BidiInfo.new("\u{05D0}\u{05D1}\u{05BC}\u{05D2}\nabc", .None).has_rtl()
+    assert BidiInfo.new("\u{05D0}\u{05D1}\u{05BC}\u{05D2} 123", .None).has_rtl()
+    assert BidiInfo.new("\u{05D0}\u{05D1}\u{05BC}\u{05D2}\n123", .None).has_rtl()
+}
+
+test "reorder_line_upstream_all_20_cases" {
+    assert_reorder_both("abc\ndef\nghi", ["abc\n", "def\n", "ghi"])
+    assert_reorder_both("ab1\nde2\ngh3", ["ab1\n", "de2\n", "gh3"])
+    assert_reorder_both("abc\n\u{0627}\u{0628}\u{062C}", ["abc\n", "\u{062C}\u{0628}\u{0627}"])
+    assert_reorder_both("\u{0627}\u{0628}\u{062C}\nabc", ["\n\u{062C}\u{0628}\u{0627}", "abc"])
+    assert_reorder_both("1.-2", ["1.-2"])
+    assert_reorder_both("1-.2", ["1-.2"])
+    assert_reorder_both("abc \u{05D0}\u{05D1}\u{05D2}", ["abc \u{05D2}\u{05D1}\u{05D0}"])
+    assert_reorder_both("123 \u{05D0}\u{05D1}\u{05D2}", ["\u{05D2}\u{05D1}\u{05D0} 123"])
+    assert_reorder_both("abc\u{202A}def", ["abc\u{202A}def"])
+    assert_reorder_both("abc\u{202A}def\u{202C}ghi", ["abc\u{202A}def\u{202C}ghi"])
+    assert_reorder_both("abc\u{2066}def\u{2069}ghi", ["abc\u{2066}def\u{2069}ghi"])
+    assert_reorder_both("\u{202B}abc \u{05D0}\u{05D1}\u{05D2}\u{202C}", ["\u{202B}\u{05D2}\u{05D1}\u{05D0} abc\u{202C}"])
+    assert_reorder_both("\u{05D0}\u{05D1}\u{05D2}? \u{05D0}\u{05D1}\u{05D2}", ["\u{05D2}\u{05D1}\u{05D0} ?\u{05D2}\u{05D1}\u{05D0}"])
+    assert_reorder_both("A \u{05D0}\u{05D1}\u{05D2}?", ["A \u{05D2}\u{05D1}\u{05D0}?"])
+    assert_reorder_both("A \u{05D0}\u{05D1}\u{05D2}?\u{200F}", ["A \u{200F}?\u{05D2}\u{05D1}\u{05D0}"])
+    assert_reorder_both("\u{05D0}\u{05D1}\u{05D2} abc", ["abc \u{05D2}\u{05D1}\u{05D0}"])
+    assert_reorder_both("abc\u{2067}.-\u{2069}ghi", ["abc\u{2067}-.\u{2069}ghi"])
+    assert_reorder_both(
+        "Hello, \u{2068}\u{202E}world\u{202C}\u{2069}!",
+        ["Hello, \u{2068}\u{202E}\u{202C}dlrow\u{2069}!"],
+    )
+    // Paired brackets in RTL run and on level boundary (N0)
+    assert_reorder_both("\u{05D0}(\u{05D1})\u{05D2}.", [".\u{05D2})\u{05D1}(\u{05D0}"])
+    assert_reorder_both("\u{05D0}\u{05D1}(\u{05D2}\u{05D3}[&ef].)gh", ["gh).]ef&[\u{05D3}\u{05D2}(\u{05D1}\u{05D0}"])
+}
+
+test "reordered_levels_and_issue_138" {
+    // Issue #138: subrange inside paragraph with explicit formatting chars
+    let s: str = "\u{202A}A\u{202C}\u{202A}A\u{202C}"
+    let b: BidiInfo = BidiInfo.new(s, .None)
+    let vr: VisualRuns = b.visual_runs(b.paragraphs[0u64], LevelRun.new(4u64, 11u64))
+    let r: u64 = 0u64
+    let covered: u64 = 0u64
+    while r < vr.runs.len() {
+        let rr: LevelRun = vr.runs[r]
+        assert s.is_char_boundary(rr.start) && s.is_char_boundary(rr.end)
+        covered += rr.len()
+        r += 1u64
+    }
+    assert covered == 7u64
+
+    // BidiTest:946 (RLI PDI)
+    let b946: BidiInfo = BidiInfo.new("\u{2067}\u{2069}", .None)
+    let rl946: Vec<Level> = b946.reordered_levels(b946.paragraphs[0u64], b946.paragraphs[0u64].range)
+    assert_levels_eq(rl946.view_of(), [0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    let rlc946: Vec<Level> = b946.reordered_levels_per_char(b946.paragraphs[0u64], b946.paragraphs[0u64].range)
+    assert_levels_eq(rlc946.view_of(), [0u8, 0u8])
+
+    // BidiTest:291284 (AN RLI PDF R)
+    let b291: BidiInfo = BidiInfo.new("\u{0605}\u{2067}\u{202C}\u{0590}", .None)
+    let rlc291: Vec<Level> = b291.reordered_levels_per_char(b291.paragraphs[0u64], b291.paragraphs[0u64].range)
+    assert rlc291.len() == 4u64
+    assert rlc291[0u64].number() == 2u8
+    assert rlc291[1u64].number() == 0u8
+    assert rlc291[3u64].number() == 1u8
+
+    // Subrange L1 ("aa טֶ")
+    let st: str = "aa \u{05D8}\u{05B6}"
+    let bt: BidiInfo = BidiInfo.new(st, .None)
+    let rlt: Vec<Level> = bt.reordered_levels(bt.paragraphs[0u64], LevelRun.new(3u64, 7u64))
+    assert_levels_eq(rlt.view_of(), [0u8, 0u8, 0u8, 1u8, 1u8, 1u8, 1u8])
+}
+
+test "paragraph_direction_and_level_at" {
+    let ltr_text: str = "hello world"
+    let rtl_text: str = "\u{0623}\u{0647}\u{0644}\u{0627} \u{0628}\u{0643}\u{0645}"
+    let all: str = "$ltr_text\n$rtl_text\n$ltr_text$rtl_text"
+    let info: BidiInfo = BidiInfo.new(all, .None)
+    assert info.paragraphs.len() == 3u64
+    let p0: Paragraph = Paragraph.new(info.paragraphs[0u64])
+    let p1: Paragraph = Paragraph.new(info.paragraphs[1u64])
+    let p2: Paragraph = Paragraph.new(info.paragraphs[2u64])
+    assert p0.direction(info) == .Ltr
+    assert p1.direction(info) == .Rtl
+    assert p2.direction(info) == .Mixed
+    assert p0.level_at(info, 0u64) == LTR_LEVEL
+    assert p1.level_at(info, 0u64) == RTL_LEVEL
+    assert p2.level_at(info, 0u64) == LTR_LEVEL
+    assert info.levels.len() == 54u64
+    assert p2.para.range.start == 28u64
+    assert p2.level_at(info, ltr_text.len()) == RTL_LEVEL
+
+    // Edge cases on "\n"
+    let bn1: BidiInfo = BidiInfo.new("\n", .None)
+    assert bn1.paragraph_direction(bn1.paragraphs[0u64]) == .Ltr
+    let bn2: BidiInfo = BidiInfo.new("\n", .Some(LTR_LEVEL))
+    assert bn2.paragraph_direction(bn2.paragraphs[0u64]) == .Ltr
+    let bn3: BidiInfo = BidiInfo.new("\n", .Some(RTL_LEVEL))
+    assert bn3.paragraph_direction(bn3.paragraphs[0u64]) == .Rtl
+}
+
+test "get_base_direction_and_full_utf8_and_utf16" {
+    assert get_base_direction("") == .Mixed
+    assert get_base_direction("123[]-+\u{2019}\u{2060}\u{00BF}?") == .Mixed
+    assert get_base_direction("3.14\npi") == .Mixed
+    assert get_base_direction("[123 'abc']") == .Ltr
+    assert get_base_direction("[123 '\u{0628}' abc") == .Rtl
+    assert get_base_direction("[123 '\u{2066}abc\u{2069}'\u{0628}]") == .Rtl
+    assert get_base_direction("[123 '\u{2066}abc\u{2068}'\u{0628}]") == .Mixed
+
+    assert get_base_direction_full("") == .Mixed
+    assert get_base_direction_full("123[]-+\u{2019}\u{2060}\u{00BF}?") == .Mixed
+    assert get_base_direction_full("3.14\npi") == .Ltr
+    assert get_base_direction_full("3.14\n\u{05D0}") == .Rtl
+    assert get_base_direction_full("[123 'abc']") == .Ltr
+    assert get_base_direction_full("[123 '\u{0628}' abc") == .Rtl
+    assert get_base_direction_full("[123 '\u{2066}abc\u{2069}'\u{0628}]") == .Rtl
+    assert get_base_direction_full("[123 '\u{2066}abc\u{2068}'\u{0628}]") == .Mixed
+    assert get_base_direction_full("[123 '\u{2066}abc\u{2068}'\n\u{0628}]") == .Rtl
+
+    // UTF-16 parity
+    assert get_base_direction_u16(to_utf16("[123 '\u{2066}abc\u{2069}'\u{0628}]").view_of()) == .Rtl
+    assert get_base_direction_full_u16(to_utf16("[123 '\u{2066}abc\u{2068}'\n\u{0628}]").view_of()) == .Rtl
+}
+
+test "reorder_visual_l2_permutation" {
+    let lv0: Vec<Level> = Level.vec([0u8, 0u8, 0u8, 0u8])?
+    let m0: Vec<u64> = BidiInfo.reorder_visual(lv0.view_of())
+    assert m0.len() == 4u64
+    assert m0[0u64] == 0u64 && m0[1u64] == 1u64 && m0[2u64] == 2u64 && m0[3u64] == 3u64
+
+    let lv1: Vec<Level> = Level.vec([0u8, 0u8, 0u8, 1u8, 1u8, 1u8, 2u8, 2u8])?
+    let m1: Vec<u64> = BidiInfo.reorder_visual(lv1.view_of())
+    let exp1: [u64; 8] = [0u64, 1u64, 2u64, 6u64, 7u64, 5u64, 4u64, 3u64]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        assert m1[i] == exp1[i]
+        i += 1u64
+    }
+
+    assert BidiInfo.reorder_visual([]).is_empty()
+}
+
+// ---------------------------------------------------------------------------
+// 5. Deep UAX #9 Edge Cases (Overflow, W1-W7, N0 Canonical/63-Cap, L1, CRLF)
+// ---------------------------------------------------------------------------
+
+test "explicit_depth_overflow_125_and_unwinding" {
+    // Push 130 RLEs (> MAX_EXPLICIT_DEPTH = 125), then 'a', then 130 PDFs, then 'b'
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let k: u64 = 0u64
+    while k < 130u64 {
+        b.push_str("\u{202B}") // RLE
+        k += 1u64
+    }
+    b.push_str("a")
+    let j: u64 = 0u64
+    while j < 130u64 {
+        b.push_str("\u{202C}") // PDF
+        j += 1u64
+    }
+    b.push_str("b")
+    let s: str = b.to_str()?
+    let info: BidiInfo = BidiInfo.new(s, .Some(LTR_LEVEL))
+    assert info.paragraphs.len() == 1u64
+    // 'a' is inside 125-capped RTL embedding (level 125) -> implicit L raises to 126!
+    assert info.levels[130u64 * 3u64].number() == 126u8
+    // 'b' after matching 130 PDFs returns to level 0!
+    assert info.levels[info.levels.len() - 1u64].number() == 0u8
+}
+
+test "w1_w7_tricky_arabic_separators_and_terminators" {
+    // W2 + W4: AL followed by EN + Arabic comma (U+060C, 2B CS) + EN -> both EN become AN, CS stays AN -> all lvl 2
+    let s1: str = "\u{0627}1\u{060C}2"
+    let i1: BidiInfo = BidiInfo.new(s1, .None)
+    assert i1.paragraphs[0u64].level == RTL_LEVEL
+    // bytes: U+0627 (2B, lvl 1), '1' (1B, lvl 2), U+060C (2B, lvl 2), '2' (1B, lvl 2)
+    assert_levels_eq(i1.levels.view_of(), [1u8, 1u8, 2u8, 2u8, 2u8, 2u8])
+
+    // W5 + W6 with intervening BN: R + ET + BN + ET + EN -> ETs and BN become EN (lvl 2)!
+    let s2: str = "\u{05D0}$"
+    let s2b: str = "$s2\u{0000}$5"
+    let i2: BidiInfo = BidiInfo.new(s2b, .None)
+    // U+05D0 (2B, lvl 1), '$' (1B, lvl 2), '\0' (BN -> lvl 2 via X9 assign_levels from prev '$'), '$' (lvl 2), '5' (lvl 2)
+    assert_levels_eq(i2.levels.view_of(), [1u8, 1u8, 2u8, 2u8, 2u8, 2u8])
+
+    // W1: NSM after RLI becomes ON (not RLI), then N1/N2 resolves it!
+    let s3: str = "\u{2067}\u{0300}\u{2069}"
+    let i3: BidiInfo = BidiInfo.new(s3, .Some(LTR_LEVEL))
+    assert i3.levels.len() == s3.len()
+}
+
+test "n0_canonical_brackets_and_63_depth_cap" {
+    // Canonical angle brackets: U+2329 (opening, norm U+3008) paired with U+3009 (closing, norm U+3008)
+    // Inside RTL embedding enclosing Hebrew -> both brackets resolve to R (level 1)!
+    let s1: str = "a \u{2329}\u{05D0}\u{3009} b"
+    let i1: BidiInfo = BidiInfo.new(s1, .Some(LTR_LEVEL))
+    // In LTR context: enclosing is R (not_e), preceding strong is 'a' (L = e) -> brackets become L (0)!
+    assert i1.levels[2u64].number() == 0u8
+    assert i1.levels[5u64].number() == 1u8 // Hebrew
+    assert i1.levels[7u64].number() == 0u8 // closing U+3009
+
+    // In RTL context: "\u{05D0} \u{2329}a\u{3009}" -> enclosed is L (not_e), preceding strong is R -> brackets stay R (1)
+    let s2: str = "\u{05D0} \u{2329}a\u{3009}"
+    let i2: BidiInfo = BidiInfo.new(s2, .Some(RTL_LEVEL))
+    assert i2.levels[3u64].number() == 1u8 // U+2329
+    assert i2.levels[6u64].number() == 2u8 // 'a'
+    assert i2.levels[7u64].number() == 1u8 // U+3009
+
+    // 70 nested '(' (> BD16 63-slot stack cap) must not trap!
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("\u{05D0}")
+    let k: u64 = 0u64
+    while k < 70u64 { b.push_byte(0x28u8); k += 1u64 }
+    b.push_str("a")
+    let j: u64 = 0u64
+    while j < 70u64 { b.push_byte(0x29u8); j += 1u64 }
+    let s3: str = b.to_str()?
+    let i3: BidiInfo = BidiInfo.new(s3, .None)
+    assert i3.levels.len() == s3.len()
+}
+
+test "crlf_paragraph_split_parity_and_simd_ascii_lengths" {
+    // Upstream unicode-bidi 0.3.18 splits on EVERY B character individually (\r and \n are both B).
+    let crlf: BidiInfo = BidiInfo.new("a\r\nb", .None)
+    assert crlf.paragraphs.len() == 3u64
+    assert crlf.paragraphs[0u64] == ParagraphInfo { range: LevelRun.new(0u64, 2u64), level: LTR_LEVEL }
+    assert crlf.paragraphs[1u64] == ParagraphInfo { range: LevelRun.new(2u64, 3u64), level: LTR_LEVEL }
+    assert crlf.paragraphs[2u64] == ParagraphInfo { range: LevelRun.new(3u64, 4u64), level: LTR_LEVEL }
+
+    // Exercise SIMD boundaries (15, 16, 17, 31, 32, 33, 64, 97 bytes) on pure ASCII
+    let ascii_long: str = "The quick brown fox jumps over the lazy dog 0123456789! ABCDEFGHIJKLMNOPQRSTUVWXYZ [ok] (test) #1"
+    assert ascii_long.len() == 97u64
+    let ba: BidiInfo = BidiInfo.new(ascii_long, .None)
+    assert ba.paragraphs.len() == 1u64
+    assert ba.paragraphs[0u64].level == LTR_LEVEL
+    assert !ba.has_rtl()
+    assert ba.reorder_line(ba.paragraphs[0u64], ba.paragraphs[0u64].range) == ascii_long
+
+    // Forced RTL on pure ASCII must NOT take the LTR level-0 fast path!
+    let ba_rtl: BidiInfo = BidiInfo.new("abc 123!", .Some(RTL_LEVEL))
+    assert ba_rtl.paragraphs[0u64].level == RTL_LEVEL
+    assert ba_rtl.has_rtl()
+    assert ba_rtl.reorder_line(ba_rtl.paragraphs[0u64], ba_rtl.paragraphs[0u64].range) == "!abc 123"
+}
+
+// ---------------------------------------------------------------------------
+// 6. Custom BidiDataSource & Cross-API Parity (BidiInfo vs BidiScratch vs Stack)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv struct CustomFlipXSource {}
+
+impl BidiDataSource for CustomFlipXSource {
+    fn bidi_class_of(ds: CustomFlipXSource, cp: u32) -> BidiClass {
+        let _ = ds
+        // Treat ASCII 'X' (0x58) as strong R to test custom BidiDataSource plumbing!
+        if cp == 0x58u32 { .R } else { bidi_class(cp) }
+    }
+
+    fn matched_opening_bracket(ds: CustomFlipXSource, cp: u32) -> Option<BidiMatchedOpeningBracket> {
+        let _ = ds
+        bidi_matched_opening_bracket(cp)
+    }
+}
+
+test "custom_bidi_data_source" {
+    let ds: CustomFlipXSource = CustomFlipXSource {}
+    assert get_base_direction_with_data_source(ds, "XX abc") == .Rtl
+    let info: BidiInfo = BidiInfo.new_with_data_source(ds, "a XX b", .None)
+    assert_levels_eq(info.levels.view_of(), [0u8, 0u8, 1u8, 1u8, 0u8, 0u8])
+    let reord: str = info.reorder_line(info.paragraphs[0u64], info.paragraphs[0u64].range)
+    assert reord == "a XX b"
+}
+
+test "cross_api_parity_bidi_info_vs_scratch_vs_stack" {
+    let cases: [str; 8] = [
+        "Pure ASCII fast path exceeding 32 bytes for SIMD u8x32 verification!",
+        "abc \u{05D0}\u{05D1}\u{05D2} 123",
+        "\u{0627}\u{0644}\u{0639}\u{0631}\u{0628}\u{064A}\u{0629} 2026 + (test) \u{0661}\u{0662}\u{0663}",
+        "Hello, \u{2068}\u{202E}world\u{202C}\u{2069}!",
+        "\u{05D0}\u{05D1}(\u{05D2}\u{05D3}[&ef].)gh",
+        "\u{202B}abc \u{05D0}\u{05D1}\u{05D2}\u{202C}   ",
+        "path/to/file \u{05E9}\u{05DC}\u{05D5}\u{05DD} https://example.com/123",
+        "\u{060B}\u{20CF}\u{06F9} \u{2067}\u{05D0} (12)\u{2069} end",
+    ]
+    let sc: BidiScratch = BidiScratch.new()
+    let lv_buf: [Level; 256] = [LTR_LEVEL; 256]
+    let vr_buf: [LevelRun; 256] = [LevelRun.new(0u64, 0u64); 256]
+    let out_buf: [u8; 256] = [0u8; 256]
+
+    let idx: u64 = 0u64
+    while idx < cases.len() {
+        let s: str = cases[idx]
+        let b: [u8] = s
+        let n: u64 = b.len()
+
+        let info: BidiInfo = BidiInfo.new(s, .None)
+        let p: ParagraphInfo = info.paragraphs[0u64]
+        let vr: VisualRuns = info.visual_runs(p, p.range)
+        let reord: str = info.reorder_line(p, p.range)
+
+        // Compare BidiScratch
+        sc.analyze(b, .None)
+        assert sc.paragraphs.len() == 1u64
+        assert sc.paragraphs[0u64] == p
+        let rc: u64 = sc.visual_runs_line(b, 0u64, p.range.start, p.range.end)
+        assert_runs_eq(sc.visual_runs.view_of(), vr.runs.view_of())
+        let wl: u64 = sc.reorder_visual_runs_to_out(b, p.range.start, p.range.end)
+        assert wl == n
+        let reord_b: [u8] = reord
+        assert std.bytes.eq(sc.line_out.view_of()[0u64..wl], reord_b)
+
+        // Compare zero-alloc stack APIs
+        let r1: StackParagraphResult = resolve_paragraph_into(b, .None, mut lv_buf)?
+        assert r1.paragraph_level == p.level
+        let k: u64 = 0u64
+        while k < n {
+            assert lv_buf[k] == info.levels[k]
+            assert sc.levels[k] == info.levels[k].number()
+            k += 1u64
+        }
+
+        let r2: StackParagraphResult = visual_runs_into(b, .None, mut lv_buf, mut vr_buf)?
+        assert r2.run_count == rc
+        assert_runs_eq(vr_buf[0u64..r2.run_count], vr.runs.view_of())
+        let k2: u64 = 0u64
+        while k2 < n {
+            assert lv_buf[k2] == vr.levels[k2]
+            k2 += 1u64
+        }
+
+        let w2: u64 = reorder_line_into(b, .None, mut out_buf)?
+        assert w2 == n
+        assert std.bytes.eq(out_buf[0u64..w2], reord_b)
+
+        idx += 1u64
+    }
+    assert idx == cases.len()
+}
+
+// ---------------------------------------------------------------------------
+// 7. Additional Conformance & Edge-Case Tests
+// ---------------------------------------------------------------------------
+
+test "stack_api_error_paths" {
+    let big: [u8; 260] = [0x61u8; 260]
+    let lv: [Level; 260] = [LTR_LEVEL; 260]
+    let vr: [LevelRun; 260] = [LevelRun.new(0u64, 0u64); 260]
+    let out: [u8; 260] = [0u8; 260]
+
+    assert (try resolve_paragraph_into(big, .None, mut lv)) == .Err(.ParagraphTooLarge { len: 260u64, max: 256u64 })
+    assert (try visual_runs_into(big, .None, mut lv, mut vr)) == .Err(.ParagraphTooLarge { len: 260u64, max: 256u64 })
+    assert (try reorder_line_into(big, .None, mut out)) == .Err(.ParagraphTooLarge { len: 260u64, max: 256u64 })
+
+    let small_lv: [Level; 2] = [LTR_LEVEL; 2]
+    let small_vr: [LevelRun; 2] = [LevelRun.new(0u64, 0u64); 2]
+    let small_out: [u8; 2] = [0u8; 2]
+    let sample: [u8] = "hello"
+    assert (try resolve_paragraph_into(sample, .None, mut small_lv)) == .Err(.BufferTooSmall { needed: 5u64, available: 2u64 })
+    assert (try visual_runs_into(sample, .None, mut lv, mut small_vr)) == .Err(.BufferTooSmall { needed: 5u64, available: 2u64 })
+    assert (try reorder_line_into(sample, .None, mut small_out)) == .Err(.BufferTooSmall { needed: 5u64, available: 2u64 })
+
+    // Empty inputs succeed with 0 runs / 0 bytes written
+    let empty: [u8] = ""
+    let re: StackParagraphResult = visual_runs_into(empty, .Some(RTL_LEVEL), mut small_lv, mut small_vr)?
+    assert re.paragraph_level == RTL_LEVEL && re.run_count == 0u64
+    assert reorder_line_into(empty, .None, mut small_out)? == 0u64
+}
+
+test "empty_neutral_and_nel_paragraphs" {
+    let b1: BidiInfo = BidiInfo.new("   \u{0085}123\u{2029}()", .None)
+    assert b1.paragraphs.len() == 3u64
+    assert b1.paragraphs[0u64] == ParagraphInfo { range: LevelRun.new(0u64, 5u64), level: LTR_LEVEL }
+    assert b1.paragraphs[1u64] == ParagraphInfo { range: LevelRun.new(5u64, 11u64), level: LTR_LEVEL }
+    assert b1.paragraphs[2u64] == ParagraphInfo { range: LevelRun.new(11u64, 13u64), level: LTR_LEVEL }
+    assert !b1.has_rtl()
+
+    let b2: BidiInfo = BidiInfo.new("\r\n\r\n", .Some(RTL_LEVEL))
+    assert b2.paragraphs.len() == 4u64
+    assert b2.has_rtl()
+}
+
+test "isolates_block_pdf_from_popping_outer_embedding" {
+    // RLE + LRI + PDF + "ab" + PDI + "\u{05D0}" + PDF:
+    // The inner PDF is inside LRI and must NOT pop the outer RLE!
+    let s: str = "\u{202B}\u{2066}\u{202C}ab\u{2069}\u{05D0}\u{202C}"
+    let info: BidiInfo = BidiInfo.new(s, .Some(LTR_LEVEL))
+    // LRI starts at byte 3 (lvl 1), inside LRI level is 2 ('a','b' at bytes 9,10 -> lvl 2),
+    // PDI at byte 11 returns to outer RLE (lvl 1), Hebrew at byte 14 has lvl 1.
+    assert info.levels[9u64].number() == 2u8
+    assert info.levels[10u64].number() == 2u8
+    assert info.levels[11u64].number() == 1u8
+    assert info.levels[14u64].number() == 1u8
+}
+
+test "lro_and_rlo_overrides_with_isolates_and_bn" {
+    // LRO forces Hebrew to L (level 2)
+    let s1: str = "\u{202D}\u{05D0}\u{05D1}\u{202C}"
+    let i1: BidiInfo = BidiInfo.new(s1, .Some(LTR_LEVEL))
+    // LRO (3B, lvl 2 -> assigned 0 from para_level at idx 0), Hebrew forced to L at lvl 2
+    assert i1.levels[3u64].number() == 2u8
+    assert i1.levels[5u64].number() == 2u8
+    assert i1.reorder_line(i1.paragraphs[0u64], i1.paragraphs[0u64].range) == s1
+
+    // RLO forces ASCII "abc" to R (level 1); trailing PDF resets to para_level=0 under L1!
+    let s2: str = "\u{202E}abc\u{202C}"
+    let i2: BidiInfo = BidiInfo.new(s2, .Some(LTR_LEVEL))
+    assert i2.levels[3u64].number() == 1u8
+    assert i2.levels[4u64].number() == 1u8
+    assert i2.levels[5u64].number() == 1u8
+    assert i2.reorder_line(i2.paragraphs[0u64], i2.paragraphs[0u64].range) == "\u{202E}cba\u{202C}"
+
+    // When non-WS follows PDF, PDF stays at prev_level (1) and reverses with "abc"!
+    let s3: str = "\u{202E}abc\u{202C}!"
+    let i3: BidiInfo = BidiInfo.new(s3, .Some(LTR_LEVEL))
+    assert i3.reorder_line(i3.paragraphs[0u64], i3.paragraphs[0u64].range) == "\u{202E}\u{202C}cba!"
+}
+
+test "w4_w5_w6_w7_number_and_separator_rules" {
+    // W4: EN + ES + BN + EN -> ES stays EN (looks past BN!)
+    let s1: str = "\u{05D0} 1-\u{0000}2"
+    let i1: BidiInfo = BidiInfo.new(s1, .None)
+    // bytes: U+05D0(2B:1,1), ' '(1), '1'(2), '-'(2), '\0'(2), '2'(2)
+    assert_levels_eq(i1.levels.view_of(), [1u8, 1u8, 1u8, 2u8, 2u8, 2u8, 2u8])
+
+    // W4 negative: AN + ES + AN -> ES becomes ON (rule W4 only keeps CS between AN, not ES!)
+    let s2: str = "\u{0627}\u{0661}-\u{0662}"
+    let i2: BidiInfo = BidiInfo.new(s2, .None)
+    // bytes: AL(2B:1,1), AN(2B:2,2), '-'(ON->R:1), AN(2B:2,2)
+    assert_levels_eq(i2.levels.view_of(), [1u8, 1u8, 2u8, 2u8, 1u8, 2u8, 2u8])
+
+    // W7: L + EN -> EN becomes L (level 0 in LTR, level 2 in RTL)
+    let s3: str = "\u{05D0} a 123"
+    let i3: BidiInfo = BidiInfo.new(s3, .None)
+    assert_levels_eq(i3.levels.view_of(), [1u8, 1u8, 1u8, 2u8, 2u8, 2u8, 2u8, 2u8])
+}
+
+test "n0_nsm_after_bracket_and_bn_before_bracket" {
+    // Opening bracket with following NSM in RTL context enclosing RTL
+    let s: str = "a (\u{0300}\u{05D0})\u{0301} b"
+    let info: BidiInfo = BidiInfo.new(s, .Some(LTR_LEVEL))
+    // Enclosed is R, preceding strong is 'a' (L = e) -> brackets AND following NSMs become L (0)!
+    assert info.levels[2u64].number() == 0u8 // '('
+    assert info.levels[3u64].number() == 0u8 // NSM U+0300
+    assert info.levels[5u64].number() == 1u8 // Hebrew
+    assert info.levels[7u64].number() == 0u8 // ')'
+    assert info.levels[8u64].number() == 0u8 // NSM U+0301
+}
+
+test "l1_segment_separator_and_trailing_whitespace_isolates" {
+    // Tab (S) and preceding WS reset to para_level (1) in RTL paragraph!
+    // Note: WS at index 8 (after '\t', before 'd') was resolved to L (lvl 2) by N1 between 'c' and 'd',
+    // and L1 only resets WS *preceding* S, not following S.
+    let s: str = "\u{05D0} abc \t def  "
+    let info: BidiInfo = BidiInfo.new(s, .None)
+    let p: ParagraphInfo = info.paragraphs[0u64]
+    let rl: Vec<Level> = info.reordered_levels(p, p.range)
+    // bytes: U+05D0(0..2:1), ' '(2:1), a(3:2), b(4:2), c(5:2), ' '(6:reset->1), '\t'(7:reset->1),
+    //        ' '(8:2), d(9:2), e(10:2), f(11:2), ' '(12:reset->1), ' '(13:reset->1)
+    assert_levels_eq(rl.view_of(), [1u8, 1u8, 1u8, 2u8, 2u8, 2u8, 1u8, 1u8, 2u8, 2u8, 2u8, 2u8, 1u8, 1u8])
+}
+
+test "line_wrapping_multi_line_single_paragraph" {
+    // Single RTL paragraph wrapped into 2 visual lines:
+    // Line 1: "\u{05D0}\u{05D1} abc " (bytes 0..9)
+    // Line 2: "def \u{05D2}\u{05D3}" (bytes 9..17)
+    let s: str = "\u{05D0}\u{05D1} abc def \u{05D2}\u{05D3}"
+    let info: BidiInfo = BidiInfo.new(s, .None)
+    assert info.paragraphs.len() == 1u64
+    let p: ParagraphInfo = info.paragraphs[0u64]
+    let line1: str = info.reorder_line(p, LevelRun.new(0u64, 9u64))
+    let line2: str = info.reorder_line(p, LevelRun.new(9u64, 17u64))
+    // Line 1 trailing space resets to para_level=1 (visual left edge!)
+    assert line1 == " abc \u{05D1}\u{05D0}"
+    assert line2 == "\u{05D3}\u{05D2} def"
+}
+
+test "smp_rtl_adlam_kharoshthi_and_emoji_utf8_utf16" {
+    // 4-byte UTF-8 / 2-unit UTF-16 SMP RTL + Emoji + Latin
+    let s: str = "\u{1E900}\u{1E901} \u{1F600} hi"
+    let b8: BidiInfo = BidiInfo.new(s, .None)
+    assert b8.paragraphs[0u64].level == RTL_LEVEL
+    let r8: str = b8.reorder_line(b8.paragraphs[0u64], b8.paragraphs[0u64].range)
+    assert r8 == "hi \u{1F600} \u{1E901}\u{1E900}"
+
+    let u16s: Vec<u16> = to_utf16(s)
+    let b16: BidiInfoU16 = BidiInfoU16.new(u16s.view_of(), .None)
+    let r16: Vec<u16> = b16.reorder_line(b16.paragraphs[0u64], b16.paragraphs[0u64].range)
+    assert_u16_eq(r16.view_of(), to_utf16(r8).view_of())
+}
+
+test "fsi_nested_and_unmatched" {
+    // Outer FSI has no strong char outside inner FSI -> outer stays FSI (LTR), inner becomes RLI!
+    let s: str = "\u{2068}123\u{2068}\u{05D0}\u{2069}456\u{2069}"
+    let init: InitialInfo = InitialInfo.new(s, .None)
+    assert init.original_classes[0u64] == .FSI
+    assert init.original_classes[6u64] == .RLI
+    assert init.paragraphs[0u64].level == LTR_LEVEL
+}
+

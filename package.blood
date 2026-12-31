@@ -1,0 +1,17 @@
+/// Pure Blood UAX #9 Unicode Bidirectional Algorithm implementation
+/// (`unicode_bidi`) with 100% semantic parity against `unicode-bidi 0.3.18`
+/// (Unicode 16.0.0: all 23 `BidiClass` values with O(1) compact 2-stage
+/// block-deduplicated tables across all 1,114,112 code points, BD16 paired
+/// brackets with N0 canonical normalization, rules P1-P3, X1-X10 isolating run
+/// sequences, W1-W7 weak types, N0-N2 neutral types, I1-I2 implicit levels,
+/// L1-L2 visual runs & line reordering, SIMD `u8x32`/`u8x16` ASCII fast paths,
+/// zero-allocation stack-buffer hot paths, reusable `BidiScratch`, custom
+/// `BidiDataSource`, and full UTF-8 & UTF-16 APIs).
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "unicode_bidi"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

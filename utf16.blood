@@ -1,0 +1,1073 @@
+/// UTF-16 (`[u16]`) UAX #9 API matching `unicode-bidi 0.3.18`'s `utf16` module:
+/// [[utf16_char_at]], [[to_utf16]], [[InitialInfoU16]], [[BidiInfoU16]],
+/// [[ParagraphBidiInfoU16]], [[get_base_direction_u16]], and [[get_base_direction_full_u16]].
+namespace unicode_bidi
+
+/// Result of decoding a UTF-16 code unit position via [[utf16_char_at]].
+@derive(Copy, Eq, Hash)
+pub struct Utf16Char {
+    /// Decoded Unicode scalar value (`U+FFFD` for unpaired surrogates).
+    pub cp: u32,
+    /// Number of UTF-16 code units consumed (`1` for BMP/unpaired surrogate, `2` for surrogate pair).
+    pub len: u64,
+}
+
+@inline(always)
+priv fn is_high_surrogate(code: u16) -> bool {
+    (code & 0xFC00u16) == 0xD800u16
+}
+
+@inline(always)
+priv fn is_low_surrogate(code: u16) -> bool {
+    (code & 0xFC00u16) == 0xDC00u16
+}
+
+/// Decode the UTF-16 character starting at code-unit index `index`.
+/// Returns `.None` if `index >= text.len()` or points to the low surrogate of a valid pair.
+/// Unpaired surrogates yield `U+FFFD` with `len = 1` (matching `unicode-bidi 0.3.18`).
+pub fn utf16_char_at(text: [u16], index: u64) -> Option<Utf16Char> {
+    let n: u64 = text.len()
+    if index >= n {
+        return .None
+    }
+    let c: u16 = text[index]
+    if !is_high_surrogate(c) && !is_low_surrogate(c) {
+        return .Some(Utf16Char { cp: c.to_u32(), len: 1u64 })
+    }
+    if is_low_surrogate(c) && index > 0u64 && is_high_surrogate(text[index - 1u64]) {
+        return .None
+    }
+    if is_high_surrogate(c) && index + 1u64 < n {
+        let lo: u16 = text[index + 1u64]
+        if is_low_surrogate(lo) {
+            let cp: u32 = 0x1_0000u32
+                + (((c - 0xD800u16).to_u32() << 10u32) | (lo - 0xDC00u16).to_u32())
+            return .Some(Utf16Char { cp, len: 2u64 })
+        }
+    }
+    .Some(Utf16Char { cp: 0xFFFDu32, len: 1u64 })
+}
+
+/// Encode a UTF-8 string into native UTF-16 code units (`Vec<u16>`).
+pub fn to_utf16(text: str) -> Vec<u16> {
+    let bytes: [u8] = text
+    let n: u64 = bytes.len()
+    let out: Vec<u16> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let dec: DecodedScalar = utf8_decode_at(bytes, i, n)
+        if dec.cp <= 0xFFFFu32 {
+            out.push(dec.cp.to_u16())
+        } else {
+            let v: u32 = dec.cp - 0x1_0000u32
+            out.push((0xD800u32 + (v >> 10u32)).to_u16())
+            out.push((0xDC00u32 + (v & 0x3FFu32)).to_u16())
+        }
+        i += dec.len
+    }
+    out
+}
+
+/// Get the UAX #9 base direction of the first paragraph of UTF-16 `text`. Zero heap allocations.
+pub fn get_base_direction_u16(text: [u16]) -> Direction {
+    get_base_direction_u16_impl(text, false)
+}
+
+/// Get the UAX #9 base direction of UTF-16 `text`, continuing past all-neutral paragraphs. Zero heap allocations.
+pub fn get_base_direction_full_u16(text: [u16]) -> Direction {
+    get_base_direction_u16_impl(text, true)
+}
+
+priv fn get_base_direction_u16_impl(text: [u16], use_full_text: bool) -> Direction {
+    let n: u64 = text.len()
+    let isolate_level: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let .Some(ch) = utf16_char_at(text, i) else {
+            i += 1u64
+            continue
+        }
+        i += ch.len
+        let cls: u8 = bidi_class_u8(ch.cp)
+        if cls == BC_LRI || cls == BC_RLI || cls == BC_FSI {
+            isolate_level += 1u64
+        } else if cls == BC_PDI {
+            if isolate_level > 0u64 { isolate_level -= 1u64 }
+        } else if cls == BC_L {
+            if isolate_level == 0u64 { return .Ltr }
+        } else if cls == BC_R || cls == BC_AL {
+            if isolate_level == 0u64 { return .Rtl }
+        } else if cls == BC_B {
+            if !use_full_text { break } else { isolate_level = 0u64 }
+        }
+    }
+    .Mixed
+}
+
+// ---------------------------------------------------------------------------
+// UTF-16 Explicit / Weak / Neutral / L1 Core
+// ---------------------------------------------------------------------------
+
+priv fn explicit_compute_u16(
+    ptext: [u16],
+    para_level: u8,
+    porig: [u8],
+    mut plevels: [u8],
+    mut pproc: [u8],
+    mut runs_out: [LevelRun],
+) -> u64 {
+    let n: u64 = ptext.len()
+    if n == 0u64 { return 0u64 }
+
+    let stack: [ExplicitStatus; 128] = [ExplicitStatus { level: 0u8, status: OVR_NEUTRAL }; 128]
+    stack[0u64] = ExplicitStatus { level: para_level, status: OVR_NEUTRAL }
+    let stack_len: u64 = 1u64
+
+    let overflow_isolate_count: u32 = 0u32
+    let overflow_embedding_count: u32 = 0u32
+    let valid_isolate_count: u32 = 0u32
+
+    let current_run_level: u8 = 0u8
+    let current_run_start: u64 = 0u64
+    let run_count: u64 = 0u64
+
+    let i: u64 = 0u64
+    while i < n {
+        let clen: u64 = match utf16_char_at(ptext, i) {
+            .Some(ch) => ch.len,
+            .None => 1u64,
+        }
+        let last: ExplicitStatus = stack[stack_len - 1u64]
+        let orig: u8 = porig[i]
+
+        if orig == BC_RLE || orig == BC_LRE || orig == BC_RLO || orig == BC_LRO
+            || orig == BC_RLI || orig == BC_LRI || orig == BC_FSI
+        {
+            plevels[i] = last.level
+            let is_isolate: bool = orig == BC_RLI || orig == BC_LRI || orig == BC_FSI
+            if is_isolate {
+                if last.status == OVR_RTL { pproc[i] = BC_R }
+                else if last.status == OVR_LTR { pproc[i] = BC_L }
+            }
+            let next_lvl: u8 = if bc_is_rtl_ctrl(orig) {
+                (last.level + 1u8) | 1u8
+            } else {
+                (last.level + 2u8) & 0xFEu8
+            }
+            if next_lvl <= MAX_EXPLICIT_DEPTH
+                && overflow_isolate_count == 0u32
+                && overflow_embedding_count == 0u32
+            {
+                let new_st: u8 = if orig == BC_RLO { OVR_RTL }
+                    else if orig == BC_LRO { OVR_LTR }
+                    else if is_isolate { OVR_ISOLATE }
+                    else { OVR_NEUTRAL }
+                stack[stack_len] = ExplicitStatus { level: next_lvl, status: new_st }
+                stack_len += 1u64
+                if is_isolate { valid_isolate_count += 1u32 } else { plevels[i] = next_lvl }
+            } else if is_isolate {
+                overflow_isolate_count += 1u32
+            } else if overflow_isolate_count == 0u32 {
+                overflow_embedding_count += 1u32
+            }
+            if !is_isolate { pproc[i] = BC_BN }
+        } else if orig == BC_PDI {
+            if overflow_isolate_count > 0u32 {
+                overflow_isolate_count -= 1u32
+            } else if valid_isolate_count > 0u32 {
+                overflow_embedding_count = 0u32
+                while stack_len > 0u64 {
+                    stack_len -= 1u64
+                    if stack[stack_len].status == OVR_ISOLATE { break }
+                }
+                valid_isolate_count -= 1u32
+            }
+            let last2: ExplicitStatus = stack[stack_len - 1u64]
+            plevels[i] = last2.level
+            if last2.status == OVR_RTL { pproc[i] = BC_R }
+            else if last2.status == OVR_LTR { pproc[i] = BC_L }
+        } else if orig == BC_PDF {
+            if overflow_isolate_count > 0u32 {
+                // do nothing
+            } else if overflow_embedding_count > 0u32 {
+                overflow_embedding_count -= 1u32
+            } else if last.status != OVR_ISOLATE && stack_len >= 2u64 {
+                stack_len -= 1u64
+            }
+            plevels[i] = stack[stack_len - 1u64].level
+            pproc[i] = BC_BN
+        } else if orig == BC_B {
+            // keep para_level
+        } else {
+            plevels[i] = last.level
+            if orig != BC_BN {
+                if last.status == OVR_RTL { pproc[i] = BC_R }
+                else if last.status == OVR_LTR { pproc[i] = BC_L }
+            }
+        }
+
+        let lv_i: u8 = plevels[i]
+        let pr_i: u8 = pproc[i]
+        let j: u64 = 1u64
+        while j < clen {
+            plevels[i + j] = lv_i
+            pproc[i + j] = pr_i
+            j += 1u64
+        }
+
+        if i == 0u64 {
+            current_run_level = lv_i
+        } else if !bc_removed_by_x9(orig) && lv_i != current_run_level {
+            runs_out[run_count] = LevelRun { start: current_run_start, end: i }
+            run_count += 1u64
+            current_run_level = lv_i
+            current_run_start = i
+        }
+        i += clen
+    }
+
+    if n > current_run_start {
+        runs_out[run_count] = LevelRun { start: current_run_start, end: n }
+        run_count += 1u64
+    }
+    run_count
+}
+
+priv fn resolve_weak_u16(
+    ptext: [u16],
+    seq_runs: [LevelRun],
+    sos: u8,
+    eos: u8,
+    mut pproc: [u8],
+) {
+    let nruns: u64 = seq_runs.len()
+    let prev_before_w4: u8 = sos
+    let prev_before_w5: u8 = sos
+    let prev_before_w1: u8 = sos
+    let last_strong_is_al: bool = false
+
+    let has_et: bool = false
+    let et_r0: u64 = 0u64
+    let et_p0: u64 = 0u64
+    let et_r1: u64 = 0u64
+    let et_p1: u64 = 0u64
+
+    let has_bn: bool = false
+    let bn_r0: u64 = 0u64
+    let bn_p0: u64 = 0u64
+
+    let run_idx: u64 = 0u64
+    while run_idx < nruns {
+        let rr: LevelRun = seq_runs[run_idx]
+        let i: u64 = rr.start
+        while i < rr.end {
+            let cur: u8 = pproc[i]
+            if cur == BC_BN {
+                if !has_bn {
+                    has_bn = true
+                    bn_r0 = run_idx
+                    bn_p0 = i
+                }
+                i += 1u64
+                continue
+            }
+
+            let w2_cls: u8 = cur
+            if cur == BC_NSM {
+                cur = if prev_before_w1 == BC_RLI || prev_before_w1 == BC_LRI
+                    || prev_before_w1 == BC_FSI || prev_before_w1 == BC_PDI
+                { BC_ON } else { prev_before_w1 }
+                pproc[i] = cur
+                w2_cls = cur
+            }
+            prev_before_w1 = cur
+
+            if cur == BC_EN {
+                if last_strong_is_al {
+                    cur = BC_AN
+                    pproc[i] = BC_AN
+                }
+            } else if cur == BC_AL {
+                cur = BC_R
+                pproc[i] = BC_R
+            }
+
+            if w2_cls == BC_L || w2_cls == BC_R { last_strong_is_al = false }
+            else if w2_cls == BC_AL { last_strong_is_al = true }
+
+            let cls_before_w456: u8 = cur
+
+            if cur == BC_EN {
+                if has_et {
+                    irs_fill_span(seq_runs, et_r0, et_p0, et_r1, et_p1, BC_EN, mut pproc)
+                    has_et = false
+                }
+            } else if cur == BC_ES || cur == BC_CS {
+                if utf16_char_at(ptext, i) is .Some(ch) {
+                    let next_cls: u8 = irs_find_next_non_x9(seq_runs, run_idx, i + ch.len, pproc, eos)
+                    if next_cls == BC_EN && last_strong_is_al { next_cls = BC_AN }
+                    let new_cls: u8 = if prev_before_w4 == BC_EN && next_cls == BC_EN {
+                        BC_EN
+                    } else if prev_before_w4 == BC_AN && cur == BC_CS && next_cls == BC_AN {
+                        BC_AN
+                    } else {
+                        BC_ON
+                    }
+                    cur = new_cls
+                    pproc[i] = new_cls
+                    if new_cls == BC_ON {
+                        irs_set_backwards_bn(seq_runs, run_idx, i, BC_ON, mut pproc)
+                        irs_set_forwards_bn(seq_runs, run_idx, i + ch.len, BC_ON, mut pproc)
+                    }
+                } else {
+                    cur = pproc[i - 1u64]
+                    pproc[i] = cur
+                }
+            } else if cur == BC_ET {
+                if prev_before_w5 == BC_EN {
+                    cur = BC_EN
+                    pproc[i] = BC_EN
+                } else {
+                    if !has_et {
+                        has_et = true
+                        if has_bn { et_r0 = bn_r0; et_p0 = bn_p0 } else { et_r0 = run_idx; et_p0 = i }
+                    }
+                    et_r1 = run_idx
+                    et_p1 = i
+                }
+            }
+
+            has_bn = false
+            prev_before_w5 = cur
+            if prev_before_w5 != BC_ET && has_et {
+                irs_fill_span(seq_runs, et_r0, et_p0, et_r1, et_p1, BC_ON, mut pproc)
+                has_et = false
+            }
+            prev_before_w4 = cls_before_w456
+            i += 1u64
+        }
+        run_idx += 1u64
+    }
+
+    if has_et {
+        irs_fill_span(seq_runs, et_r0, et_p0, et_r1, et_p1, BC_ON, mut pproc)
+    }
+
+    let last_strong_is_l: bool = sos == BC_L
+    let r2: u64 = 0u64
+    while r2 < nruns {
+        let rr: LevelRun = seq_runs[r2]
+        let k: u64 = rr.start
+        while k < rr.end {
+            let c: u8 = pproc[k]
+            if c == BC_EN {
+                if last_strong_is_l { pproc[k] = BC_L }
+            } else if c == BC_L {
+                last_strong_is_l = true
+            } else if c == BC_R || c == BC_AL {
+                last_strong_is_l = false
+            }
+            k += 1u64
+        }
+        r2 += 1u64
+    }
+}
+
+priv fn resolve_neutral_u16(
+    ptext: [u16],
+    seq_runs: [LevelRun],
+    sos: u8,
+    eos: u8,
+    plevels: [u8],
+    porig: [u8],
+    mut pproc: [u8],
+    mut pairs_buf: [BracketPair],
+) {
+    let nruns: u64 = seq_runs.len()
+    if nruns == 0u64 { return }
+    let e: u8 = level_u8_to_bc(plevels[seq_runs[0u64].start])
+    let not_e: u8 = if e == BC_L { BC_R } else { BC_L }
+
+    let bstack: [BracketStackItem; 63] = [BracketStackItem { opening: 0u32, pos: 0u64, run_idx: 0u64 }; 63]
+    let bstack_len: u64 = 0u64
+    let pair_count: u64 = 0u64
+    let max_pairs: u64 = pairs_buf.len()
+
+    let run_idx: u64 = 0u64
+    while run_idx < nruns {
+        let rr: LevelRun = seq_runs[run_idx]
+        let sub: [u16] = ptext[rr.start..rr.end]
+        let rel: u64 = 0u64
+        while rel < sub.len() {
+            let .Some(ch) = utf16_char_at(sub, rel) else {
+                rel += 1u64
+                continue
+            }
+            let actual: u64 = rr.start + rel
+            if pproc[actual] == BC_ON {
+                if bidi_matched_opening_bracket(ch.cp) is .Some(matched) {
+                    if matched.is_open {
+                        if bstack_len >= 63u64 { break }
+                        bstack[bstack_len] = BracketStackItem { opening: matched.opening, pos: actual, run_idx }
+                        bstack_len += 1u64
+                    } else {
+                        let si: u64 = bstack_len
+                        while si > 0u64 {
+                            si -= 1u64
+                            if bstack[si].opening == matched.opening {
+                                if pair_count < max_pairs {
+                                    pairs_buf[pair_count] = BracketPair {
+                                        start: bstack[si].pos,
+                                        end: actual,
+                                        start_run: bstack[si].run_idx,
+                                        end_run: run_idx,
+                                    }
+                                    pair_count += 1u64
+                                }
+                                bstack_len = si
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            rel += ch.len
+        }
+        run_idx += 1u64
+    }
+
+    if pair_count > 1u64 {
+        sort_bracket_pairs(mut pairs_buf, pair_count)
+    }
+
+    let pi: u64 = 0u64
+    while pi < pair_count {
+        let pair: BracketPair = pairs_buf[pi]
+        let start_clen: u64 = match utf16_char_at(ptext, pair.start) {
+            .Some(ch) => ch.len,
+            .None => 1u64,
+        }
+        let found_e: bool = false
+        let found_not_e: bool = false
+
+        let sr: u64 = pair.start_run
+        let sp: u64 = pair.start + start_clen
+        let stop_scan: bool = false
+        while sr < nruns && !stop_scan {
+            let rr: LevelRun = seq_runs[sr]
+            let k: u64 = if sr == pair.start_run { sp } else { rr.start }
+            while k < rr.end {
+                if k >= pair.end {
+                    stop_scan = true
+                    break
+                }
+                let cls: u8 = pproc[k]
+                if cls == e {
+                    found_e = true
+                    stop_scan = true
+                    break
+                } else if cls == not_e {
+                    found_not_e = true
+                } else if cls == BC_EN || cls == BC_AN {
+                    if e == BC_L { found_not_e = true } else { found_e = true; stop_scan = true; break }
+                }
+                k += 1u64
+            }
+            sr += 1u64
+        }
+
+        let has_set: bool = false
+        let c_set: u8 = e
+        if found_e {
+            has_set = true
+            c_set = e
+        } else if found_not_e {
+            let prev_strong: u8 = sos
+            let found_prev: bool = false
+            let bs0: u64 = seq_runs[pair.start_run].start
+            let bp: u64 = pair.start
+            while bp > bs0 {
+                bp -= 1u64
+                let pc: u8 = pproc[bp]
+                if pc == BC_L || pc == BC_R || pc == BC_EN || pc == BC_AN {
+                    prev_strong = pc
+                    found_prev = true
+                    break
+                }
+            }
+            let br: u64 = pair.start_run
+            while br > 0u64 && !found_prev {
+                br -= 1u64
+                let rr: LevelRun = seq_runs[br]
+                let bk: u64 = rr.end
+                while bk > rr.start {
+                    bk -= 1u64
+                    let pc: u8 = pproc[bk]
+                    if pc == BC_L || pc == BC_R || pc == BC_EN || pc == BC_AN {
+                        prev_strong = pc
+                        found_prev = true
+                        break
+                    }
+                }
+            }
+            if prev_strong == BC_EN || prev_strong == BC_AN { prev_strong = BC_R }
+            has_set = true
+            c_set = prev_strong
+        }
+
+        if has_set {
+            let end_clen: u64 = match utf16_char_at(ptext, pair.end) {
+                .Some(ch) => ch.len,
+                .None => 1u64,
+            }
+            let j1: u64 = pair.start
+            while j1 < pair.start + start_clen { pproc[j1] = c_set; j1 += 1u64 }
+            let j2: u64 = pair.end
+            while j2 < pair.end + end_clen { pproc[j2] = c_set; j2 += 1u64 }
+            irs_set_backwards_bn(seq_runs, pair.start_run, pair.start, c_set, mut pproc)
+            irs_set_forwards_nsm_bn(seq_runs, pair.start_run, pair.start + start_clen, c_set, porig, mut pproc)
+            irs_set_forwards_nsm_bn(seq_runs, pair.end_run, pair.end + end_clen, c_set, porig, mut pproc)
+        }
+        pi += 1u64
+    }
+
+    // N1 & N2
+    let prev_cls: u8 = sos
+    let in_ni: bool = false
+    let ni_r0: u64 = 0u64
+    let ni_p0: u64 = 0u64
+    let ni_r1: u64 = 0u64
+    let ni_p1: u64 = 0u64
+
+    let r3: u64 = 0u64
+    while r3 < nruns {
+        let rr: LevelRun = seq_runs[r3]
+        let k: u64 = rr.start
+        while k < rr.end {
+            let c: u8 = pproc[k]
+            if bc_is_ni(c) || c == BC_BN {
+                if !in_ni { in_ni = true; ni_r0 = r3; ni_p0 = k }
+                ni_r1 = r3
+                ni_p1 = k
+            } else {
+                if in_ni {
+                    let nc: u8 = resolve_ni_pair(prev_cls, c, e)
+                    irs_fill_span(seq_runs, ni_r0, ni_p0, ni_r1, ni_p1, nc, mut pproc)
+                    in_ni = false
+                }
+                prev_cls = c
+            }
+            k += 1u64
+        }
+        r3 += 1u64
+    }
+    if in_ni {
+        let nc: u8 = resolve_ni_pair(prev_cls, eos, e)
+        irs_fill_span(seq_runs, ni_r0, ni_p0, ni_r1, ni_p1, nc, mut pproc)
+    }
+}
+
+priv fn reorder_levels_u16(
+    line_classes: [u8],
+    mut line_levels: [u8],
+    line_text: [u16],
+    para_level: u8,
+) {
+    let n: u64 = line_text.len()
+    let has_reset_from: bool = true
+    let reset_from: u64 = 0u64
+    let has_reset_to: bool = false
+    let reset_to: u64 = 0u64
+    let prev_level: u8 = para_level
+
+    let i: u64 = 0u64
+    while i < n {
+        let clen: u64 = match utf16_char_at(line_text, i) {
+            .Some(ch) => ch.len,
+            .None => 1u64,
+        }
+        let cls: u8 = line_classes[i]
+        if cls == BC_B || cls == BC_S {
+            has_reset_to = true
+            reset_to = i + clen
+            if !has_reset_from { has_reset_from = true; reset_from = i }
+        } else if cls == BC_WS || cls == BC_FSI || cls == BC_LRI || cls == BC_RLI || cls == BC_PDI {
+            if !has_reset_from { has_reset_from = true; reset_from = i }
+        } else if bc_removed_by_x9(cls) {
+            if !has_reset_from { has_reset_from = true; reset_from = i }
+            let j: u64 = 0u64
+            while j < clen { line_levels[i + j] = prev_level; j += 1u64 }
+        } else {
+            has_reset_from = false
+        }
+
+        if has_reset_from && has_reset_to {
+            let j: u64 = reset_from
+            while j < reset_to { line_levels[j] = para_level; j += 1u64 }
+            has_reset_from = false
+            has_reset_to = false
+        }
+        prev_level = line_levels[i]
+        i += clen
+    }
+
+    if has_reset_from {
+        let j: u64 = reset_from
+        while j < n { line_levels[j] = para_level; j += 1u64 }
+    }
+}
+
+priv fn compute_para_u16(
+    ptext: [u16],
+    para_level: u8,
+    is_pure_ltr: bool,
+    has_isolates: bool,
+    porig: [u8],
+    mut plevels: [u8],
+) {
+    let n: u64 = ptext.len()
+    fill_u8_range(mut plevels, 0u64, n, para_level)
+    if n == 0u64 || (para_level == 0u8 && is_pure_ltr) {
+        return
+    }
+    let proc_buf: Vec<u8> = Vec.with_capacity(n)
+    let k: u64 = 0u64
+    while k < n { proc_buf.push(porig[k]); k += 1u64 }
+    let pproc: [u8] = std.buf.slice_u8_mut(mut proc_buf.items, 0u64, n)
+
+    let runs_buf: Vec<LevelRun> = Vec.filled(n, LevelRun { start: 0u64, end: 0u64 })
+    let runs_sl: [LevelRun] = std.buf.slice_mut<LevelRun>(mut runs_buf.items, 0u64, n)
+    let run_count: u64 = explicit_compute_u16(ptext, para_level, porig, mut plevels, mut pproc, mut runs_sl)
+
+    let irs_runs_buf: Vec<LevelRun> = Vec.filled(run_count, LevelRun { start: 0u64, end: 0u64 })
+    let irs_meta_buf: Vec<IrsMeta> = Vec.filled(run_count, IrsMeta { run_off: 0u64, run_len: 0u64, sos: BC_L, eos: BC_L })
+    let irs_runs_sl: [LevelRun] = std.buf.slice_mut<LevelRun>(mut irs_runs_buf.items, 0u64, run_count)
+    let irs_meta_sl: [IrsMeta] = std.buf.slice_mut<IrsMeta>(mut irs_meta_buf.items, 0u64, run_count)
+
+    let seq_count: u64 = if !has_isolates {
+        irs_no_isolates(para_level, porig, plevels, runs_sl, run_count, mut irs_runs_sl, mut irs_meta_sl)
+    } else {
+        let rn: Vec<u64> = Vec.filled(run_count, 0u64)
+        let sh: Vec<u64> = Vec.filled(run_count + 1u64, 0u64)
+        let st: Vec<u64> = Vec.filled(run_count + 1u64, 0u64)
+        let sc: Vec<u64> = Vec.filled(run_count + 1u64, 0u64)
+        let dh: Vec<u64> = Vec.filled(run_count, 0u64)
+        let rn_sl: [u64] = std.buf.slice_mut<u64>(mut rn.items, 0u64, run_count)
+        let sh_sl: [u64] = std.buf.slice_mut<u64>(mut sh.items, 0u64, run_count + 1u64)
+        let st_sl: [u64] = std.buf.slice_mut<u64>(mut st.items, 0u64, run_count + 1u64)
+        let sc_sl: [u64] = std.buf.slice_mut<u64>(mut sc.items, 0u64, run_count + 1u64)
+        let dh_sl: [u64] = std.buf.slice_mut<u64>(mut dh.items, 0u64, run_count)
+        irs_with_isolates(
+            para_level,
+            porig,
+            plevels,
+            runs_sl,
+            run_count,
+            mut rn_sl,
+            mut sh_sl,
+            mut st_sl,
+            mut sc_sl,
+            mut dh_sl,
+            mut irs_runs_sl,
+            mut irs_meta_sl,
+        )
+    }
+
+    let pair_cap: u64 = (n >> 1u64) + 1u64
+    let pairs_buf: Vec<BracketPair> = Vec.filled(pair_cap, BracketPair { start: 0u64, end: 0u64, start_run: 0u64, end_run: 0u64 })
+    let pairs_sl: [BracketPair] = std.buf.slice_mut<BracketPair>(mut pairs_buf.items, 0u64, pair_cap)
+
+    let s: u64 = 0u64
+    while s < seq_count {
+        let meta: IrsMeta = irs_meta_sl[s]
+        let sr: [LevelRun] = irs_runs_sl[meta.run_off..meta.run_off + meta.run_len]
+        resolve_weak_u16(ptext, sr, meta.sos, meta.eos, mut pproc)
+        resolve_neutral_u16(ptext, sr, meta.sos, meta.eos, plevels, porig, mut pproc, mut pairs_sl)
+        s += 1u64
+    }
+
+    resolve_levels_and_x9(para_level, porig, pproc, mut plevels)
+}
+
+// ---------------------------------------------------------------------------
+// Public UTF-16 Types: InitialInfoU16, BidiInfoU16, ParagraphBidiInfoU16
+// ---------------------------------------------------------------------------
+
+/// Initial bidi information for a UTF-16 code-unit slice (`[u16]`).
+pub struct InitialInfoU16 {
+    pub text: Vec<u16>,
+    pub original_classes: Vec<BidiClass>,
+    pub paragraphs: Vec<ParagraphInfo>,
+}
+
+/// Find paragraphs and `BidiClass` values for a UTF-16 code-unit slice.
+pub fn InitialInfoU16.new(text: [u16], default_para_level: Option<Level>) -> InitialInfoU16 {
+    let n: u64 = text.len()
+    let copy_text: Vec<u16> = Vec.with_capacity(n)
+    let c: u64 = 0u64
+    while c < n { copy_text.push(text[c]); c += 1u64 }
+
+    let orig_u8: Vec<u8> = Vec.with_capacity(n)
+    let paragraphs: Vec<ParagraphInfo> = Vec.new()
+    let iso_stack: Vec<IsolateEntry> = Vec.new()
+    let para_start: u64 = 0u64
+    let para_level_opt: Option<Level> = default_para_level
+
+    let i: u64 = 0u64
+    while i < n {
+        let .Some(ch) = utf16_char_at(text, i) else { i += 1u64; continue }
+        let cls: u8 = bidi_class_u8(ch.cp)
+        let j: u64 = 0u64
+        while j < ch.len { orig_u8.push(cls); j += 1u64 }
+        if cls == BC_B {
+            let para_end: u64 = i + ch.len
+            paragraphs.push(ParagraphInfo {
+                range: LevelRun { start: para_start, end: para_end },
+                level: para_level_opt ?? LTR_LEVEL,
+            })
+            para_start = para_end
+            para_level_opt = default_para_level
+            iso_stack.clear()
+        } else if cls == BC_L || cls == BC_R || cls == BC_AL {
+            let iso_n: u64 = iso_stack.len()
+            if iso_n > 0u64 {
+                let top: IsolateEntry = iso_stack[iso_n - 1u64]
+                if orig_u8[top.start] == BC_FSI {
+                    let repl: u8 = if cls == BC_L { BC_LRI } else { BC_RLI }
+                    let k: u64 = 0u64
+                    while k < top.len { orig_u8[top.start + k] = repl; k += 1u64 }
+                }
+            } else if para_level_opt.is_none() {
+                para_level_opt = .Some(if cls != BC_L { RTL_LEVEL } else { LTR_LEVEL })
+            }
+        } else if cls == BC_RLI || cls == BC_LRI || cls == BC_FSI {
+            iso_stack.push(IsolateEntry { start: i, len: ch.len })
+        } else if cls == BC_PDI {
+            let iso_n: u64 = iso_stack.len()
+            if iso_n > 0u64 { iso_stack.truncate(iso_n - 1u64) }
+        }
+        i += ch.len
+    }
+    if para_start < n {
+        paragraphs.push(ParagraphInfo {
+            range: LevelRun { start: para_start, end: n },
+            level: para_level_opt ?? LTR_LEVEL,
+        })
+    }
+
+    let original_classes: Vec<BidiClass> = Vec.with_capacity(n)
+    let k: u64 = 0u64
+    while k < n { original_classes.push(BidiClass.from_u8(orig_u8[k])); k += 1u64 }
+    InitialInfoU16 { text: copy_text, original_classes, paragraphs }
+}
+
+/// Complete UAX #9 bidi information for a UTF-16 code-unit slice (`[u16]`).
+pub struct BidiInfoU16 {
+    pub text: Vec<u16>,
+    pub original_classes: Vec<BidiClass>,
+    pub levels: Vec<Level>,
+    pub paragraphs: Vec<ParagraphInfo>,
+}
+
+/// Split UTF-16 `text` into paragraphs and resolve UAX #9 embedding levels.
+pub fn BidiInfoU16.new(text: [u16], default_para_level: Option<Level>) -> BidiInfoU16 {
+    let n: u64 = text.len()
+    let copy_text: Vec<u16> = Vec.with_capacity(n)
+    let c: u64 = 0u64
+    while c < n { copy_text.push(text[c]); c += 1u64 }
+
+    let orig_u8: Vec<u8> = Vec.with_capacity(n)
+    let paragraphs: Vec<ParagraphInfo> = Vec.new()
+    let para_flags: Vec<ParaFlags> = Vec.new()
+    let iso_stack: Vec<IsolateEntry> = Vec.new()
+    let para_start: u64 = 0u64
+    let para_level_opt: Option<Level> = default_para_level
+    let is_pure_ltr: bool = true
+    let has_isolates: bool = false
+
+    let i: u64 = 0u64
+    while i < n {
+        let .Some(ch) = utf16_char_at(text, i) else { i += 1u64; continue }
+        let cls: u8 = bidi_class_u8(ch.cp)
+        let j: u64 = 0u64
+        while j < ch.len { orig_u8.push(cls); j += 1u64 }
+        if cls == BC_B {
+            let para_end: u64 = i + ch.len
+            paragraphs.push(ParagraphInfo {
+                range: LevelRun { start: para_start, end: para_end },
+                level: para_level_opt ?? LTR_LEVEL,
+            })
+            para_flags.push(ParaFlags { is_pure_ltr, has_isolate_controls: has_isolates })
+            para_start = para_end
+            para_level_opt = default_para_level
+            is_pure_ltr = true
+            has_isolates = false
+            iso_stack.clear()
+        } else if cls == BC_L || cls == BC_R || cls == BC_AL {
+            if cls != BC_L { is_pure_ltr = false }
+            let iso_n: u64 = iso_stack.len()
+            if iso_n > 0u64 {
+                let top: IsolateEntry = iso_stack[iso_n - 1u64]
+                if orig_u8[top.start] == BC_FSI {
+                    let repl: u8 = if cls == BC_L { BC_LRI } else { BC_RLI }
+                    let k: u64 = 0u64
+                    while k < top.len { orig_u8[top.start + k] = repl; k += 1u64 }
+                }
+            } else if para_level_opt.is_none() {
+                para_level_opt = .Some(if cls != BC_L { RTL_LEVEL } else { LTR_LEVEL })
+            }
+        } else if cls == BC_AN || cls == BC_LRE || cls == BC_RLE || cls == BC_LRO || cls == BC_RLO {
+            is_pure_ltr = false
+        } else if cls == BC_RLI || cls == BC_LRI || cls == BC_FSI {
+            is_pure_ltr = false
+            has_isolates = true
+            iso_stack.push(IsolateEntry { start: i, len: ch.len })
+        } else if cls == BC_PDI {
+            let iso_n: u64 = iso_stack.len()
+            if iso_n > 0u64 { iso_stack.truncate(iso_n - 1u64) }
+        }
+        i += ch.len
+    }
+    if para_start < n {
+        paragraphs.push(ParagraphInfo {
+            range: LevelRun { start: para_start, end: n },
+            level: para_level_opt ?? LTR_LEVEL,
+        })
+        para_flags.push(ParaFlags { is_pure_ltr, has_isolate_controls: has_isolates })
+    }
+
+    let lvl_u8: Vec<u8> = Vec.filled(n, 0u8)
+    let p: u64 = 0u64
+    while p < paragraphs.len() {
+        let para: ParagraphInfo = paragraphs[p]
+        let fl: ParaFlags = para_flags[p]
+        let ps: u64 = para.range.start
+        let pe: u64 = para.range.end
+        let pl_sl: [u8] = std.buf.slice_u8_mut(mut lvl_u8.items, ps, pe)
+        compute_para_u16(
+            text[ps..pe],
+            para.level.number(),
+            fl.is_pure_ltr,
+            fl.has_isolate_controls,
+            orig_u8.view_of()[ps..pe],
+            mut pl_sl,
+        )
+        p += 1u64
+    }
+
+    let original_classes: Vec<BidiClass> = Vec.with_capacity(n)
+    let levels: Vec<Level> = Vec.with_capacity(n)
+    let k: u64 = 0u64
+    while k < n {
+        original_classes.push(BidiClass.from_u8(orig_u8[k]))
+        levels.push(level_unchecked(lvl_u8[k]))
+        k += 1u64
+    }
+    BidiInfoU16 { text: copy_text, original_classes, levels, paragraphs }
+}
+
+/// Produce Rule L1 reordered levels for UTF-16 `line`.
+pub fn BidiInfoU16.reordered_levels(bi: BidiInfoU16, para: ParagraphInfo, line: LevelRun) -> Vec<Level> {
+    let total: u64 = bi.levels.len()
+    let out_u8: Vec<u8> = Vec.with_capacity(total)
+    let i: u64 = 0u64
+    while i < total { out_u8.push(bi.levels[i].number()); i += 1u64 }
+    if line.start < line.end && line.end <= total {
+        let llen: u64 = line.end - line.start
+        let line_cls: Vec<u8> = Vec.with_capacity(llen)
+        let k: u64 = line.start
+        while k < line.end { line_cls.push(bi.original_classes[k].to_u8()); k += 1u64 }
+        let line_lvl_sl: [u8] = std.buf.slice_u8_mut(mut out_u8.items, line.start, line.end)
+        reorder_levels_u16(
+            line_cls.view_of(),
+            mut line_lvl_sl,
+            bi.text.view_of()[line.start..line.end],
+            para.level.number(),
+        )
+    }
+    let out: Vec<Level> = Vec.with_capacity(total)
+    let j: u64 = 0u64
+    while j < total { out.push(level_unchecked(out_u8[j])); j += 1u64 }
+    out
+}
+
+/// Produce Rule L1 reordered levels, one per Unicode scalar value in `bi.text`.
+pub fn BidiInfoU16.reordered_levels_per_char(bi: BidiInfoU16, para: ParagraphInfo, line: LevelRun) -> Vec<Level> {
+    let lv: Vec<Level> = bi.reordered_levels(para, line)
+    let tv: [u16] = bi.text.view_of()
+    let n: u64 = tv.len()
+    let out: Vec<Level> = Vec.new()
+    let i: u64 = 0u64
+    while i < n {
+        let .Some(ch) = utf16_char_at(tv, i) else { i += 1u64; continue }
+        out.push(lv[i])
+        i += ch.len
+    }
+    out
+}
+
+/// Run Rules L1 & L2 on UTF-16 `line`.
+pub fn BidiInfoU16.visual_runs(bi: BidiInfoU16, para: ParagraphInfo, line: LevelRun) -> VisualRuns {
+    let lv: Vec<Level> = bi.reordered_levels(para, line)
+    let total: u64 = lv.len()
+    if line.start >= line.end || line.end > total {
+        return VisualRuns { levels: lv, runs: [] }
+    }
+    let lv_u8: Vec<u8> = Vec.with_capacity(total)
+    let i: u64 = 0u64
+    while i < total { lv_u8.push(lv[i].number()); i += 1u64 }
+    let llen: u64 = line.end - line.start
+    let runs_buf: Vec<LevelRun> = Vec.filled(llen, LevelRun { start: 0u64, end: 0u64 })
+    let runs_sl: [LevelRun] = std.buf.slice_mut<LevelRun>(mut runs_buf.items, 0u64, llen)
+    let rc: u64 = visual_runs_l2(lv_u8.view_of(), line.start, line.end, mut runs_sl)
+    runs_buf.truncate(rc)
+    VisualRuns { levels: lv, runs: runs_buf }
+}
+
+/// Reorder a UTF-16 line into display order, preserving surrogate pairs intact when reversing RTL runs.
+pub fn BidiInfoU16.reorder_line(bi: BidiInfoU16, para: ParagraphInfo, line: LevelRun) -> Vec<u16> {
+    let tv: [u16] = bi.text.view_of()
+    let total: u64 = tv.len()
+    if line.start >= line.end || line.end > total {
+        return []
+    }
+    if !has_rtl(bi.levels.view_of()[line.start..line.end]) {
+        let out: Vec<u16> = Vec.with_capacity(line.end - line.start)
+        let k: u64 = line.start
+        while k < line.end { out.push(tv[k]); k += 1u64 }
+        return out
+    }
+    let vr: VisualRuns = bi.visual_runs(para, line)
+    let out: Vec<u16> = Vec.with_capacity(line.end - line.start)
+    let r: u64 = 0u64
+    while r < vr.runs.len() {
+        let rr: LevelRun = vr.runs[r]
+        if rr.end > rr.start {
+            if vr.levels[rr.start].is_rtl() {
+                let pos: u64 = rr.end
+                while pos > rr.start {
+                    pos -= 1u64
+                    let cu: u16 = tv[pos]
+                    if is_low_surrogate(cu) && pos > rr.start && is_high_surrogate(tv[pos - 1u64]) {
+                        out.push(tv[pos - 1u64])
+                        out.push(cu)
+                        pos -= 1u64
+                    } else {
+                        out.push(cu)
+                    }
+                }
+            } else {
+                let k: u64 = rr.start
+                while k < rr.end { out.push(tv[k]); k += 1u64 }
+            }
+        }
+        r += 1u64
+    }
+    out
+}
+
+/// Returns `true` if any resolved level in `bi.levels` is RTL (odd).
+@inline(always)
+pub fn BidiInfoU16.has_rtl(bi: BidiInfoU16) -> bool {
+    has_rtl(bi.levels.view_of())
+}
+
+/// Returns the direction (`Ltr`, `Rtl`, or `Mixed`) of paragraph `para`.
+@inline(always)
+pub fn BidiInfoU16.paragraph_direction(bi: BidiInfoU16, para: ParagraphInfo) -> Direction {
+    para_direction(bi.levels.view_of()[para.range.start..para.range.end])
+}
+
+/// Returns the resolved [[Level]] at paragraph-relative code-unit offset `pos`.
+@inline(always)
+pub fn BidiInfoU16.paragraph_level_at(bi: BidiInfoU16, para: ParagraphInfo, pos: u64) -> Level {
+    bi.levels[para.range.start + pos]
+}
+
+/// Single-paragraph UTF-16 bidi info (matching `unicode_bidi::utf16::ParagraphBidiInfo`).
+pub struct ParagraphBidiInfoU16 {
+    pub text: Vec<u16>,
+    pub original_classes: Vec<BidiClass>,
+    pub levels: Vec<Level>,
+    pub paragraph_level: Level,
+    pub is_pure_ltr: bool,
+}
+
+/// Analyze UTF-16 `text` as a single paragraph.
+pub fn ParagraphBidiInfoU16.new(text: [u16], default_para_level: Option<Level>) -> ParagraphBidiInfoU16 {
+    let n: u64 = text.len()
+    let copy_text: Vec<u16> = Vec.with_capacity(n)
+    let c: u64 = 0u64
+    while c < n { copy_text.push(text[c]); c += 1u64 }
+
+    let orig_u8: Vec<u8> = Vec.with_capacity(n)
+    let iso_stack: Vec<IsolateEntry> = Vec.new()
+    let para_level_opt: Option<Level> = default_para_level
+    let is_pure_ltr: bool = true
+    let has_isolates: bool = false
+
+    let i: u64 = 0u64
+    while i < n {
+        let .Some(ch) = utf16_char_at(text, i) else { i += 1u64; continue }
+        let cls: u8 = bidi_class_u8(ch.cp)
+        let j: u64 = 0u64
+        while j < ch.len { orig_u8.push(cls); j += 1u64 }
+        if cls == BC_L || cls == BC_R || cls == BC_AL {
+            if cls != BC_L { is_pure_ltr = false }
+            let iso_n: u64 = iso_stack.len()
+            if iso_n > 0u64 {
+                let top: IsolateEntry = iso_stack[iso_n - 1u64]
+                if orig_u8[top.start] == BC_FSI {
+                    let repl: u8 = if cls == BC_L { BC_LRI } else { BC_RLI }
+                    let k: u64 = 0u64
+                    while k < top.len { orig_u8[top.start + k] = repl; k += 1u64 }
+                }
+            } else if para_level_opt.is_none() {
+                para_level_opt = .Some(if cls != BC_L { RTL_LEVEL } else { LTR_LEVEL })
+            }
+        } else if cls == BC_AN || cls == BC_LRE || cls == BC_RLE || cls == BC_LRO || cls == BC_RLO {
+            is_pure_ltr = false
+        } else if cls == BC_RLI || cls == BC_LRI || cls == BC_FSI {
+            is_pure_ltr = false
+            has_isolates = true
+            iso_stack.push(IsolateEntry { start: i, len: ch.len })
+        } else if cls == BC_PDI {
+            let iso_n: u64 = iso_stack.len()
+            if iso_n > 0u64 { iso_stack.truncate(iso_n - 1u64) }
+        }
+        i += ch.len
+    }
+
+    let para_level: Level = para_level_opt ?? LTR_LEVEL
+    let lvl_u8: Vec<u8> = Vec.filled(n, 0u8)
+    let pl_sl: [u8] = std.buf.slice_u8_mut(mut lvl_u8.items, 0u64, n)
+    compute_para_u16(text, para_level.number(), is_pure_ltr, has_isolates, orig_u8.view_of(), mut pl_sl)
+
+    let original_classes: Vec<BidiClass> = Vec.with_capacity(n)
+    let levels: Vec<Level> = Vec.with_capacity(n)
+    let k: u64 = 0u64
+    while k < n {
+        original_classes.push(BidiClass.from_u8(orig_u8[k]))
+        levels.push(level_unchecked(lvl_u8[k]))
+        k += 1u64
+    }
+    ParagraphBidiInfoU16 {
+        text: copy_text,
+        original_classes,
+        levels,
+        paragraph_level: para_level,
+        is_pure_ltr,
+    }
+}
+
+/// Returns `true` if `!bi.is_pure_ltr`.
+@inline(always)
+pub fn ParagraphBidiInfoU16.has_rtl(bi: ParagraphBidiInfoU16) -> bool {
+    !bi.is_pure_ltr
+}
+
+/// Return the direction (`Ltr`, `Rtl`, or `Mixed`) from `bi.levels`.
+@inline(always)
+pub fn ParagraphBidiInfoU16.direction(bi: ParagraphBidiInfoU16) -> Direction {
+    para_direction(bi.levels.view_of())
+}

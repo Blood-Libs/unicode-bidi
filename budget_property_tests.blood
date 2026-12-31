@@ -1,0 +1,373 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs, `std.Tape` property
+/// tests, and zero-trap fuzzing suites for `unicode_bidi`.
+namespace unicode_bidi
+
+// ---------------------------------------------------------------------------
+// 1. `@budget(max_heap_allocs: 0)` Zero-Allocation Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_table_lookups() -> u64 {
+    let acc: u64 = 0u64
+    let cp: u32 = 0u32
+    while cp < 0x100u32 {
+        acc += bidi_class(cp).to_u8().to_u64()
+        if bidi_matched_opening_bracket(cp) is .Some(m) {
+            acc += m.opening.to_u64()
+        }
+        cp += 1u32
+    }
+    let samples: [u32; 14] = [
+        0x05D0u32, 0x0627u32, 0x0660u32, 0x06F5u32, 0x200Fu32, 0x202Au32, 0x2068u32,
+        0x2329u32, 0x3009u32, 0xFB50u32, 0x10800u32, 0x1EE00u32, 0xE0020u32, 0xE0150u32,
+    ]
+    let i: u64 = 0u64
+    while i < samples.len() {
+        acc += bidi_class(samples[i]).to_u8().to_u64()
+        if bidi_matched_opening_bracket(samples[i]) is .Some(m) {
+            acc += m.opening.to_u64()
+        }
+        i += 1u64
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_base_direction_and_has_rtl() -> u64 {
+    let b1: [u8] = "Pure ASCII LTR sentence with numbers 12345 and symbols []{}()!"
+    let b2: [u8] = "[123 '\u{2066}abc\u{2069}'\u{0628}]"
+    let b3: [u8] = "3.14\n\u{05D0}\u{05D1}\u{05D2}"
+    assert get_base_direction_bytes(b1) == .Ltr
+    assert get_base_direction_bytes(b2) == .Rtl
+    assert get_base_direction_bytes(b3) == .Mixed
+    assert get_base_direction_full_bytes(b3) == .Rtl
+
+    let u16s: [u16; 6] = [0x005Bu16, 0x0031u16, 0x0628u16, 0x0020u16, 0x0061u16, 0x005Du16]
+    assert get_base_direction_u16(u16s) == .Rtl
+    assert get_base_direction_full_u16(u16s) == .Rtl
+
+    let lvs: [Level; 4] = [LTR_LEVEL, LTR_LEVEL, RTL_LEVEL, LTR_LEVEL]
+    assert has_rtl(lvs)
+    let lvs2: [Level; 4] = [LTR_LEVEL, LTR_LEVEL, LTR_LEVEL, LTR_LEVEL]
+    assert !has_rtl(lvs2)
+    1u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_stack_resolve_and_visual_runs() -> u64 fails { BidiError } {
+    let lv_buf: [Level; 256] = [LTR_LEVEL; 256]
+    let vr_buf: [LevelRun; 256] = [LevelRun.new(0u64, 0u64); 256]
+    let out_buf: [u8; 256] = [0u8; 256]
+
+    // 1. Pure ASCII SIMD fast path (> 64 bytes)
+    let s1: [u8] = "Fast ASCII SIMD u8x32 path: zero heap allocations, 100% UAX #9 compliant!"
+    let r1: StackParagraphResult = visual_runs_into(s1, .None, mut lv_buf, mut vr_buf)?
+    assert r1.is_pure_ltr && r1.run_count == 1u64 && r1.paragraph_level == LTR_LEVEL
+    let w1: u64 = reorder_line_into(s1, .None, mut out_buf)?
+    assert w1 == s1.len()
+
+    // 2. Complex mixed RTL + Arabic + Hebrew + Isolates + Overrides + Brackets + Trailing WS
+    let s2: [u8] = "\u{05D0}\u{05D1}(\u{05D2}\u{05D3}[&ef].)gh \u{2068}\u{202E}world\u{202C}\u{2069} \u{0627}\u{0661}\u{0662}  "
+    let r2: StackParagraphResult = resolve_paragraph_into(s2, .None, mut lv_buf)?
+    assert r2.paragraph_level == RTL_LEVEL && !r2.is_pure_ltr
+    let r3: StackParagraphResult = visual_runs_into(s2, .None, mut lv_buf, mut vr_buf)?
+    assert r3.run_count >= 3u64
+    let w2: u64 = reorder_line_into(s2, .None, mut out_buf)?
+    assert w2 == s2.len()
+
+    w1 + w2
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_scratch_steady_state(mut sc: BidiScratch) -> u64 {
+    let s1: [u8] = "First pure ASCII paragraph.\nSecond pure ASCII paragraph 0123456789!"
+    let s2: [u8] = "\u{0627}\u{0644}\u{0639}\u{0631}\u{0628}\u{064A}\u{0629} 2026 (test)\nHello \u{2067}\u{05E9}\u{05DC}\u{05D5}\u{05DD}\u{2069}!"
+    let total_runs: u64 = 0u64
+
+    sc.analyze(s1, .None)
+    let p: u64 = 0u64
+    while p < sc.paragraphs.len() {
+        let para: ParagraphInfo = sc.paragraphs[p]
+        total_runs += sc.visual_runs_line(s1, p, para.range.start, para.range.end)
+        let _ = sc.reorder_visual_runs_to_out(s1, para.range.start, para.range.end)
+        p += 1u64
+    }
+
+    sc.analyze(s2, .None)
+    let p2: u64 = 0u64
+    while p2 < sc.paragraphs.len() {
+        let para: ParagraphInfo = sc.paragraphs[p2]
+        total_runs += sc.visual_runs_line(s2, p2, para.range.start, para.range.end)
+        let _ = sc.reorder_visual_runs_to_out(s2, para.range.start, para.range.end)
+        p2 += 1u64
+    }
+    total_runs
+}
+
+test "budget_zero_alloc_table_lookups" {
+    assert proof_zero_alloc_table_lookups() > 0u64
+}
+
+test "budget_zero_alloc_base_direction_and_has_rtl" {
+    assert proof_zero_alloc_base_direction_and_has_rtl() == 1u64
+}
+
+test "budget_zero_alloc_stack_resolve_and_visual_runs" {
+    assert proof_zero_alloc_stack_resolve_and_visual_runs()? > 100u64
+}
+
+test "budget_zero_alloc_scratch_steady_state" {
+    // Pre-warm BidiScratch once with a complex input, then prove 0 heap allocs in steady state!
+    let sc: BidiScratch = BidiScratch.with_capacity(512u64)
+    let warmup: [u8] = "\u{0627}\u{2067}\u{05D0}(a)\u{2069}\n\u{05D1}123\u{202B}xy\u{202C} (1+2) [ab] \u{2068}test\u{2069}   "
+    sc.analyze(warmup, .None)
+    let i: u64 = 0u64
+    while i < sc.paragraphs.len() {
+        let pr: ParagraphInfo = sc.paragraphs[i]
+        let _ = sc.visual_runs_line(warmup, i, pr.range.start, pr.range.end)
+        let _ = sc.reorder_visual_runs_to_out(warmup, pr.range.start, pr.range.end)
+        i += 1u64
+    }
+    // Also ensure all internal scratch vectors have capacity >= 256 before zero-alloc proof
+    let pad: [u8; 200] = [0x61u8; 200]
+    sc.analyze(pad, .Some(RTL_LEVEL))
+    let _ = sc.visual_runs_line(pad, 0u64, 0u64, 200u64)
+    let _ = sc.reorder_visual_runs_to_out(pad, 0u64, 200u64)
+
+    let runs: u64 = proof_zero_alloc_scratch_steady_state(mut sc)
+    assert runs >= 4u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. `std.Tape` Property & Fuzz Tests
+// ---------------------------------------------------------------------------
+
+priv fn gen_bidi_utf8(mut t: std.Tape, max_tokens: u64, allow_newlines: bool) -> str {
+    let tokens: [str; 32] = [
+        "a", "Z", "0", "9", " ", "+", "-", ",", ".", "$",
+        "(", ")", "[", "]", "{", "}", "?", "!", "\t", "\u{0000}",
+        "\u{05D0}", "\u{05D1}", "\u{0627}", "\u{0661}", "\u{060C}",
+        "\u{0300}", "\u{200F}", "\u{202A}", "\u{202B}", "\u{202C}",
+        "\u{2066}", "\u{2067}",
+    ]
+    let extra: [str; 8] = [
+        "\u{2068}", "\u{2069}", "\u{202D}", "\u{202E}",
+        "\u{2329}", "\u{3009}", "\u{10800}", "\u{1F600}",
+    ]
+    let count: u64 = t.pick(max_tokens + 1u64)
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < count {
+        let pick: u64 = t.pick(if allow_newlines { 42u64 } else { 40u64 })
+        if pick < 32u64 {
+            b.push_str(tokens[pick])
+        } else if pick < 40u64 {
+            b.push_str(extra[pick - 32u64])
+        } else if pick == 40u64 {
+            b.push_byte(0x0Au8)
+        } else {
+            b.push_str("\u{2029}")
+        }
+        i += 1u64
+    }
+    b.to_str() ?? ""
+}
+
+test "property_visual_runs_partition_and_utf8_invariants" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let s: str = gen_bidi_utf8(mut t, 40u64, true)
+    let def_mode: u64 = t.pick(3u64)
+    let def_lv: Option<Level> = if def_mode == 0u64 {
+        .None
+    } else if def_mode == 1u64 {
+        .Some(LTR_LEVEL)
+    } else {
+        .Some(RTL_LEVEL)
+    }
+
+    let info: BidiInfo = BidiInfo.new(s, def_lv)
+    let n: u64 = s.len()
+    assert info.levels.len() == n
+    assert info.original_classes.len() == n
+
+    // Paragraphs must form an exact contiguous partition of [0, n)
+    let cursor: u64 = 0u64
+    let pi: u64 = 0u64
+    while pi < info.paragraphs.len() {
+        let para: ParagraphInfo = info.paragraphs[pi]
+        assert para.range.start == cursor
+        assert para.range.end > para.range.start
+        assert para.range.end <= n
+        cursor = para.range.end
+
+        let vr: VisualRuns = info.visual_runs(para, para.range)
+        assert vr.levels.len() == n
+
+        // Verify visual runs form an exact disjoint partition of para.range on UTF-8 boundaries!
+        let seen: Vec<u8> = Vec.filled(para.len(), 0u8)
+        let total_len: u64 = 0u64
+        let ri: u64 = 0u64
+        while ri < vr.runs.len() {
+            let rr: LevelRun = vr.runs[ri]
+            assert rr.start >= para.range.start
+            assert rr.end > rr.start
+            assert rr.end <= para.range.end
+            assert s.is_char_boundary(rr.start)
+            assert s.is_char_boundary(rr.end)
+            let k: u64 = rr.start
+            while k < rr.end {
+                let rel: u64 = k - para.range.start
+                assert seen[rel] == 0u8
+                seen[rel] = 1u8
+                k += 1u64
+            }
+            total_len += rr.len()
+            ri += 1u64
+        }
+        assert total_len == para.len()
+
+        // Reordered line preserves exact byte length and valid UTF-8!
+        let reord: str = info.reorder_line(para, para.range)
+        assert reord.len() == para.len()
+
+        pi += 1u64
+    }
+    assert cursor == n
+}
+
+test "property_bidi_info_vs_scratch_vs_stack_parity" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let s: str = gen_bidi_utf8(mut t, 36u64, false)
+    let def_lv: Option<Level> = match t.pick(3u64) {
+        0u64 => .None,
+        1u64 => .Some(LTR_LEVEL),
+        _ => .Some(RTL_LEVEL),
+    }
+
+    let b: [u8] = s
+    let n: u64 = b.len()
+    let info: BidiInfo = BidiInfo.new(s, def_lv)
+    let sc: BidiScratch = BidiScratch.new()
+    sc.analyze(b, def_lv)
+
+    assert sc.paragraphs.len() == info.paragraphs.len()
+    assert sc.levels.len() == n
+    let i: u64 = 0u64
+    while i < n {
+        assert sc.levels[i] == info.levels[i].number()
+        i += 1u64
+    }
+
+    if n > 0u64 && n <= STACK_MAX_BYTES && info.paragraphs.len() == 1u64 {
+        let p: ParagraphInfo = info.paragraphs[0u64]
+        let vr: VisualRuns = info.visual_runs(p, p.range)
+        let reord: str = info.reorder_line(p, p.range)
+
+        let rc: u64 = sc.visual_runs_line(b, 0u64, p.range.start, p.range.end)
+        assert_runs_eq(sc.visual_runs.view_of(), vr.runs.view_of())
+        let wl: u64 = sc.reorder_visual_runs_to_out(b, p.range.start, p.range.end)
+        let rb: [u8] = reord
+        assert std.bytes.eq(sc.line_out.view_of()[0u64..wl], rb)
+
+        let lv_buf: [Level; 256] = [LTR_LEVEL; 256]
+        let vr_buf: [LevelRun; 256] = [LevelRun.new(0u64, 0u64); 256]
+        let out_buf: [u8; 256] = [0u8; 256]
+
+        let r1: StackParagraphResult = resolve_paragraph_into(b, def_lv, mut lv_buf)?
+        assert r1.paragraph_level == p.level
+        let r2: StackParagraphResult = visual_runs_into(b, def_lv, mut lv_buf, mut vr_buf)?
+        assert r2.run_count == rc
+        assert_runs_eq(vr_buf[0u64..r2.run_count], vr.runs.view_of())
+        let w2: u64 = reorder_line_into(b, def_lv, mut out_buf)?
+        assert std.bytes.eq(out_buf[0u64..w2], rb)
+    }
+}
+
+test "property_utf8_vs_utf16_parity" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let s: str = gen_bidi_utf8(mut t, 28u64, true)
+    let def_lv: Option<Level> = if t.pick(2u64) == 0u64 { .None } else { .Some(RTL_LEVEL) }
+
+    let u16s: Vec<u16> = to_utf16(s)
+    assert get_base_direction(s) == get_base_direction_u16(u16s.view_of())
+    assert get_base_direction_full(s) == get_base_direction_full_u16(u16s.view_of())
+
+    let b8: BidiInfo = BidiInfo.new(s, def_lv)
+    let b16: BidiInfoU16 = BidiInfoU16.new(u16s.view_of(), def_lv)
+    assert b8.paragraphs.len() == b16.paragraphs.len()
+    assert b8.has_rtl() == b16.has_rtl()
+
+    let pi: u64 = 0u64
+    while pi < b8.paragraphs.len() {
+        let p8: ParagraphInfo = b8.paragraphs[pi]
+        let p16: ParagraphInfo = b16.paragraphs[pi]
+        assert p8.level == p16.level
+        let l8: Vec<Level> = b8.reordered_levels_per_char(p8, p8.range)
+        let l16: Vec<Level> = b16.reordered_levels_per_char(p16, p16.range)
+        assert l8.len() == l16.len()
+        let k: u64 = 0u64
+        while k < l8.len() {
+            assert l8[k] == l16[k]
+            k += 1u64
+        }
+        let r8: str = b8.reorder_line(p8, p8.range)
+        let r16: Vec<u16> = b16.reorder_line(p16, p16.range)
+        let r8_u16: Vec<u16> = to_utf16(r8)
+        assert_u16_eq(r8_u16.view_of(), r16.view_of())
+        pi += 1u64
+    }
+}
+
+test "property_reorder_visual_bijection" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let n: u64 = t.pick(32u64)
+    let lvs: Vec<Level> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        lvs.push(Level.new(t.pick(8u64).to_u8())?)
+        i += 1u64
+    }
+    let perm: Vec<u64> = reorder_visual(lvs.view_of())
+    assert perm.len() == n
+    let seen: Vec<u8> = Vec.filled(n, 0u8)
+    let j: u64 = 0u64
+    while j < n {
+        let idx: u64 = perm[j]
+        assert idx < n
+        assert seen[idx] == 0u8
+        seen[idx] = 1u8
+        j += 1u64
+    }
+}
+
+test "fuzz_arbitrary_raw_bytes_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let len: u64 = t.pick(80u64)
+    let raw: Vec<u8> = Vec.with_capacity(len)
+    let i: u64 = 0u64
+    while i < len {
+        raw.push(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    let sl: [u8] = raw.view_of()
+    let _ = get_base_direction_bytes(sl)
+    let _ = get_base_direction_full_bytes(sl)
+
+    let sc: BidiScratch = BidiScratch.new()
+    sc.analyze(sl, .None)
+    let p: u64 = 0u64
+    while p < sc.paragraphs.len() {
+        let pr: ParagraphInfo = sc.paragraphs[p]
+        let _ = sc.visual_runs_line(sl, p, pr.range.start, pr.range.end)
+        let _ = sc.reorder_visual_runs_to_out(sl, pr.range.start, pr.range.end)
+        p += 1u64
+    }
+
+    let lv_buf: [Level; 256] = [LTR_LEVEL; 256]
+    let vr_buf: [LevelRun; 256] = [LevelRun.new(0u64, 0u64); 256]
+    let out_buf: [u8; 256] = [0u8; 256]
+    let _ = try resolve_paragraph_into(sl, .None, mut lv_buf)
+    let _ = try visual_runs_into(sl, .None, mut lv_buf, mut vr_buf)
+    let _ = try reorder_line_into(sl, .None, mut out_buf)
+    assert raw.len() == len
+}
