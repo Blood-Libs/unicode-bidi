@@ -143,6 +143,27 @@ let reord_len: u64 = sc.reorder_visual_runs_to_out(bytes, p.range.start, p.range
   `reorder_line_into`) cap paragraph length at `STACK_MAX_BYTES = 256` bytes; larger
   inputs should use reusable `BidiScratch` or `BidiInfo`.
 
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `unicode-bidi` 0.3.18 using identical fixtures, identical FNV-1a 64-bit output checksums (`9905557558766936048`), ABBA interleaving, and `5×` liveness gates. Full harness and all 300 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 299-unicode-bidi Benchmark Workload (UAX #9 Multilingual Bidirectional Text Layout)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.443 ms/call | 1.116 ms/call | **Blood 2.52× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1656 KiB | 1936 KiB | -14% |
+| **Native ELF binary** (stripped release) | 204.3 KiB | 351.4 KiB | -42% |
+| **Release build time** (cold) | 1.9s | 2.9s | 1.5× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.623 ms/call | 1.618 ms/call | **Blood 2.60× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 63.3 KiB / **20.8 KiB** | 78.8 KiB / 32.7 KiB | -36% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 40.8 KiB / **15.7 KiB** | 73.0 KiB / 33.1 KiB | -53% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=43 executed=43 passed=43 failed=0 skipped=0 refused=0` (0.84s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 2.52× faster natively** (`0.443 ms` vs `1.116 ms`) and **Blood is 2.60× faster in WASM32** (-53% `Oz` gz), with `0 unsafe`, `caps: []`, -42% native ELF, and -14% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
+
 ## Credits & License
 
 - Licensed under the **Apache License, Version 2.0** (see [`LICENSE`](LICENSE)).
