@@ -1,0 +1,26 @@
+# unicode-bidi (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-dep UAX #9 Unicode 16.0.0 Bidirectional Algorithm: 14.2 KiB O(1) UCD tables (1.11M code points), SIMD ASCII fast path, UTF-8/UTF-16, @budget(max_heap_allocs: 0) & unicode-bidi 0.3.18 parity
+
+- Version: v0.1.0
+- Package name: unicode_bidi
+- Install: `blood pkg add github:Blood-Libs/unicode-bidi@v0.1.0 --name unicode_bidi`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Text, Search & Unicode
+- Repository: https://github.com/Blood-Libs/unicode-bidi
+- Docs: https://blood-libs.github.io/unicode-bidi/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.443 ms vs Rust 1.116 ms (2.52x Rust/Blood)
+- WASM32: Blood 0.623 ms vs Rust 1.618 ms
+- Native ELF: Blood 204.3 KiB vs Rust 351.4 KiB (-42%)
+- Peak RSS: Blood 1656 KiB vs Rust 1936 KiB (-14%)
+
+## Modules (5 source files, 6085 LOC, 18 pub fn)
+- `algorithm.blood` (2345 LOC, 4 pub fn, 3 pub types)
+- `bidi.blood` (680 LOC, 6 pub fn, 5 pub types)
+- `level.blood` (302 LOC, 2 pub fn, 9 pub types)
+- `tables.blood` (308 LOC, 2 pub fn, 19 pub types)
+- `utf16.blood` (1073 LOC, 4 pub fn, 4 pub types)
