@@ -1,8 +1,18 @@
 # `unicode_bidi` — Pure Blood UAX #9 Unicode Bidirectional Algorithm
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/unicode-bidi@v0.1.0 --name unicode_bidi` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/unicode-bidi/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/unicode-bidi/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-apache2.svg" alt="Apache-2.0"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/unicode-bidi@v0.1.0 --name unicode_bidi`
+> **Docs & Benchmarks:** [blood-libs.github.io/unicode-bidi/](https://blood-libs.github.io/unicode-bidi/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Text, Unicode & Templates
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 0.443 ms | 1.116 ms | **Blood 2.52× faster** |
+| WASM32 `Oz` gz | 15.7 KiB | 33.1 KiB | -53% |
+| Native ELF / RSS | 204.3 KiB / 1656 KiB | 351.4 KiB / 1936 KiB | -42% ELF |
+| LLVM Tests | 43/43 passed (0.84s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Clean-room, high-performance **Unicode Bidirectional Algorithm (UAX #9, Unicode 16.0.0)**
 implementation in pure **Blood `v0.0.26`** with 100% semantic parity against
